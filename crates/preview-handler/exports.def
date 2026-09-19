@@ -1,0 +1,8 @@
+; COM in-process server exports. PRIVATE keeps them out of the import
+; library so MSVC does not warn LNK4104 (they are for CoGetClassObject /
+; GetProcAddress, not for linking).
+EXPORTS
+    DllCanUnloadNow PRIVATE
+    DllGetClassObject PRIVATE
+    DllRegisterServer PRIVATE
+    DllUnregisterServer PRIVATE

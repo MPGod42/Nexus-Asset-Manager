@@ -1,0 +1,26 @@
+[workspace]
+members = ["src-tauri", "crates/nexus-vk", "crates/preview-handler"]
+default-members = ["src-tauri", "crates/nexus-vk", "crates/preview-handler"]
+resolver = "2"
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/mpgod42/nexus-asset-manager"
+homepage = "https://github.com/mpgod42/nexus-asset-manager"
+authors = ["MPGod42 <30552960+MPGod42@users.noreply.github.com>"]
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true
+
+# Mesh parse/upload is dominated by tight loops; size-opt makes GLB loads crawl.
+[profile.dev.package.nexus-vk]
+opt-level = 3
+
+[profile.release.package.nexus-vk]
+opt-level = 3

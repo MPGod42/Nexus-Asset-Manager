@@ -1,0 +1,80 @@
+# Node & Dependencies
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+
+.vscode/
+
+# Vendored llama.cpp Vulkan runtime (downloaded by scripts/ensure-llama-runtime.js)
+vendor/llama-runtime-gpu/**
+!vendor/llama-runtime-gpu/.gitkeep
+vendor/llama-runtime-gpu.staging/
+
+# Vendored FFmpeg sidecar (downloaded by scripts/ensure-ffmpeg-runtime.js)
+vendor/ffmpeg/**
+!vendor/ffmpeg/.gitkeep
+vendor/ffmpeg.staging/
+
+# Download caches must not be copied into the application bundle.
+vendor/.cache/
+
+# Frontend build (Vite)
+dist/
+dist-ssr/
+.vite/
+out/
+
+# Tauri / Cargo (workspace target/ and Cargo.lock live at the repo root)
+target/
+crates/**/Cargo.lock
+src-tauri/gen/
+src-tauri/WixTools/
+release/
+
+# Rust tooling
+**/*.rs.bk
+
+# TypeScript & Cache
+*.tsbuildinfo
+.eslintcache
+.stylelintcache
+
+# Environment Variables & Local Config
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.local
+
+# Logs
+logs
+*.log
+
+# Local databases (real runtime DB lives in the OS AppData dir, never in-repo)
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# Editor & OS files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+Desktop.ini
+
+# IDE & Tooling configs
+.idea/
+.claude/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?

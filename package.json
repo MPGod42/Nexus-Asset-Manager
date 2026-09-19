@@ -1,0 +1,67 @@
+{
+  "name": "nexus-asset-manager",
+  "version": "1.0.0",
+  "private": true,
+  "description": "High-performance native asset manager & multi-format 3D/Image/Media/Doc explorer with virtualization and background indexing",
+  "scripts": {
+    "install": "node scripts/install-dependencies.js",
+    "setup": "npm ci",
+    "dev": "tauri dev",
+    "dev:ui": "vite",
+    "ensure:resources": "node scripts/ensure-native-resources.js",
+    "build:preview-handler": "cargo build --release -p nexus3d_preview_handler",
+    "prebuild": "node scripts/check-build-prerequisites.js && node scripts/ensure-native-resources.js --release",
+    "build": "tauri build",
+    "release": "npm run build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "bench:preview": "vite build && cargo run -p nexus3d_preview_handler --release --bin preview-latency -- --ui-root dist --fail-above-ms 1000",
+    "test:installer": "powershell -ExecutionPolicy Bypass -File scripts/test-installer.ps1",
+    "tauri": "tauri"
+  },
+  "keywords": [
+    "asset-manager",
+    "3d",
+    "gltf",
+    "obj",
+    "fbx",
+    "images",
+    "tauri",
+    "virtualized-grid",
+    "hardware-accelerated"
+  ],
+  "author": {
+    "name": "MPGod42",
+    "email": "30552960+MPGod42@users.noreply.github.com"
+  },
+  "homepage": "https://github.com/mpgod42/nexus-asset-manager",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mpgod42/nexus-asset-manager.git"
+  },
+  "bugs": {
+    "url": "https://github.com/mpgod42/nexus-asset-manager/issues"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0",
+    "npm": ">=9.0.0"
+  },
+  "dependencies": {
+    "@tanstack/react-virtual": "^3.14.9",
+    "@tauri-apps/api": "^2.8.0",
+    "clsx": "^2.1.1",
+    "lucide-react": "^0.454.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.8.0",
+    "@types/node": "^22.10.2",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.7"
+  }
+}

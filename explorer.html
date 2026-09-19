@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Nexus Explorer Preview</title>
+    <script>
+      (() => {
+        const query = new URLSearchParams(window.location.search);
+        window.__NEXUS_PREVIEW_T0__ = performance.now();
+        if (query.get('model') === '1') {
+          document.documentElement.classList.add('explorer-model-document');
+        }
+        const send = (command, payload) => {
+          try {
+            window.chrome?.webview?.postMessage(JSON.stringify({
+              type: 'nexus-preview',
+              command,
+              payload
+            }));
+          } catch (_) {}
+        };
+        send('boot', { t: window.__NEXUS_PREVIEW_T0__ });
+      })();
+    </script>
+    <style>
+      html, body, #root {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #090d16;
+      }
+      html.explorer-model-document,
+      html.explorer-model-document body,
+      html.explorer-model-document #root {
+        background: transparent;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/explorer-main.tsx"></script>
+  </body>
+</html>
