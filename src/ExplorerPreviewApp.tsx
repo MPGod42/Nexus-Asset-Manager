@@ -14,6 +14,20 @@ function sourceFromLocation() {
   };
 }
 
+function stopAllDomMedia(): void {
+  const mediaEls = document.querySelectorAll('audio, video');
+  mediaEls.forEach((el) => {
+    const media = el as HTMLMediaElement;
+    try {
+      media.pause();
+      media.removeAttribute('src');
+      media.load();
+    } catch {
+      // ignore teardown errors
+    }
+  });
+}
+
 export const ExplorerPreviewApp: React.FC = () => {
   const [source, setSource] = useState(sourceFromLocation);
   const [plugin, setPlugin] = useState<ExplorerPreviewPlugin | null>(null);
@@ -22,7 +36,7 @@ export const ExplorerPreviewApp: React.FC = () => {
   const name = path.split(/[\\/]/).pop() || source.file || 'Preview';
   const extension = name.includes('.') ? `.${name.split('.').pop() || ''}` : '';
   const kind = previewKindForExtension(extension);
-  const isModelPreview = isModelExtension(extension);
+  const isModelPreview = Boolean(path) && isModelExtension(extension);
 
   useEffect(() => {
     document.documentElement.classList.toggle('explorer-model-document', isModelPreview);
@@ -33,7 +47,9 @@ export const ExplorerPreviewApp: React.FC = () => {
       t: performance.now(),
       warmup: source.warmup
     });
-  }, [source.warmup]);
+    // Only announce page readiness once on initial mount.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     const webview = explorerWebView();
@@ -41,9 +57,20 @@ export const ExplorerPreviewApp: React.FC = () => {
 
     const onMessage = (event: { data: unknown }) => {
       const value = parseExplorerMessage(event.data);
-      if (!value || value.type !== 'nexus-preview' || value.command !== 'load') return;
+      if (!value || value.type !== 'nexus-preview') return;
+
+      if (value.command === 'unload') {
+        stopAllDomMedia();
+        (window as unknown as { __NEXUS_EXPLORER_PREVIEW__?: { path: string; assetUrl: string } }).__NEXUS_EXPLORER_PREVIEW__ = undefined;
+        setPlugin(null);
+        setSource({ path: '', file: '', fileHost: 'nexus-file.local', warmup: false });
+        return;
+      }
+
+      if (value.command !== 'load') return;
       const payload = (value.payload || value.value || {}) as { path?: string; file?: string; fileHost?: string; model?: boolean };
       if (!payload.path) return;
+      stopAllDomMedia();
       const nextPath = payload.path;
       const nextFile = payload.file || nextPath.split(/[\\/]/).pop() || '';
       const nextHost = payload.fileHost || 'nexus-file.local';
@@ -60,9 +87,11 @@ export const ExplorerPreviewApp: React.FC = () => {
 
   useEffect(() => {
     let cancelled = false;
-    if (!path && source.warmup) {
+    if (!path) {
       setPlugin(null);
-      postExplorerMessage('nexus-preview', 'ui', { category: 'warmup', t: performance.now() });
+      if (source.warmup) {
+        postExplorerMessage('nexus-preview', 'ui', { category: 'warmup', t: performance.now() });
+      }
       return;
     }
     loadPreviewPlugin(extension).then((next) => {
@@ -75,7 +104,7 @@ export const ExplorerPreviewApp: React.FC = () => {
   }, [extension, path, source.warmup]);
 
   useEffect(() => {
-    if (!plugin) return;
+    if (!plugin || !path) return;
     postExplorerMessage('nexus-preview', 'ui', {
       category: plugin.kind,
       extension,
@@ -84,7 +113,7 @@ export const ExplorerPreviewApp: React.FC = () => {
   }, [plugin, extension, path]);
 
   const asset: Asset = {
-    id: 'explorer-preview',
+    id: path ? `explorer:${path}` : 'explorer-preview',
     name,
     path,
     dirPath: path.replace(/[\\/][^\\/]*$/, ''),
@@ -103,7 +132,7 @@ export const ExplorerPreviewApp: React.FC = () => {
 
   return (
     <main className={`explorer-preview-root ${isModelPreview ? 'explorer-model-preview-root' : ''}`}>
-      {Preview ? <Preview asset={asset} /> : null}
+      {Preview && path ? <Preview key={path} asset={asset} /> : null}
     </main>
   );
 };

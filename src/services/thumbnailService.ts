@@ -192,6 +192,7 @@ export function renderVideoThumbnailDataUrl(
     const captureFrame = () => {
       if (isDone) return;
       isDone = true;
+      let requeuedDeferred = false;
       try {
         const vw = video.videoWidth;
         const vh = video.videoHeight;
@@ -251,6 +252,7 @@ export function renderVideoThumbnailDataUrl(
       }
 
       hasSeeked = true;
+      let requeuedDeferred = false;
       try {
         if (duration > 0.5) {
           // Target random frame around 1/3rd (28% - 38% into the video)
@@ -324,6 +326,7 @@ export function renderImageThumbnailDataUrl(
       isDone = true;
       clearTimeout(timeoutId);
 
+      let requeuedDeferred = false;
       try {
         const iw = img.naturalWidth;
         const ih = img.naturalHeight;
@@ -401,13 +404,23 @@ export async function renderAudioWaveformThumbnailDataUrl(
   const width = 280;
   const height = 280;
 
-  // 1. Fetch file as arrayBuffer (limit to 10MB slice to ensure fast decoding)
-  const response = await fetch(fileUrl);
-  if (!response.ok) {
-    throw new Error(`Failed to fetch audio: ${response.statusText}`);
+  // 1. Fetch only the first 10MB via Range request with a timeout so multi-hundred-MB
+  // or multi-GB audio files never stall thumbnailing or exhaust RAM.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  let arrayBuffer: ArrayBuffer;
+  try {
+    const response = await fetch(fileUrl, {
+      signal: controller.signal,
+      headers: { Range: 'bytes=0-10485759' }
+    });
+    if (!response.ok && response.status !== 206) {
+      throw new Error(`Failed to fetch audio: ${response.statusText}`);
+    }
+    arrayBuffer = await response.arrayBuffer();
+  } finally {
+    clearTimeout(timer);
   }
-
-  const arrayBuffer = await response.arrayBuffer();
   const sliceBuffer = arrayBuffer.byteLength > 10 * 1024 * 1024
     ? arrayBuffer.slice(0, 10 * 1024 * 1024)
     : arrayBuffer;
@@ -644,6 +657,8 @@ class PriorityThumbnailQueue {
   private completedOrFailed = new Set<string>();
   /** Explicit regenerates — these skip the "park 3D while preview is live" wait. */
   private forceIds = new Set<string>();
+  /** Caps deferred-GPU retries so a stubborn GPU/driver state cannot spin forever. */
+  private deferredRetries = new Map<string, number>();
   private isProcessing = false;
   private pause3d = false;
   /** Paired setPause3d(true/false) callers, kept separate so we can yield only the preview. */
@@ -799,6 +814,7 @@ class PriorityThumbnailQueue {
     this.backgroundQueue = [];
     this.queuedIds.clear();
     this.forceIds.clear();
+    this.deferredRetries.clear();
     this.completedOrFailed.clear();
     for (const id of this.inProgress) this.cancelledIds.add(id);
     this.emitStatus();
@@ -829,6 +845,7 @@ class PriorityThumbnailQueue {
     this.inProgress.delete(assetId);
     this.queuedIds.delete(assetId);
     this.forceIds.delete(assetId);
+    this.deferredRetries.delete(assetId);
     this.cancelledIds.delete(assetId);
     const inHighIdx = this.highPriorityQueue.findIndex((a) => a.id === assetId);
     if (inHighIdx !== -1) {
@@ -894,7 +911,9 @@ class PriorityThumbnailQueue {
     this.completedOrFailed.add(asset.id);
     this.queuedIds.delete(asset.id);
     this.forceIds.delete(asset.id);
+    this.deferredRetries.delete(asset.id);
     asset.thumbnailStatus = 'error';
+    autoTagQueue.notifyThumbnailUnavailable(asset.id);
     try {
       await getAssetAPI()?.markThumbnailError?.(asset.id);
     } catch {
@@ -915,6 +934,10 @@ class PriorityThumbnailQueue {
         : this.backgroundQueue.shift()!;
 
       if (!asset || this.inProgress.has(asset.id) || this.completedOrFailed.has(asset.id)) {
+        if (asset) {
+          this.queuedIds.delete(asset.id);
+          this.forceIds.delete(asset.id);
+        }
         this.emitStatus();
         continue;
       }
@@ -955,6 +978,7 @@ class PriorityThumbnailQueue {
       });
       this.emitStatus();
 
+      let requeuedDeferred = false;
       try {
         if (this.cancelledIds.has(asset.id)) continue;
 
@@ -988,7 +1012,8 @@ class PriorityThumbnailQueue {
 
         if (asset.category === 'video') {
           if (api?.generateVideoThumbnail) {
-            try {
+            let requeuedDeferred = false;
+      try {
               finalUrl = await withTimeout(api.generateVideoThumbnail(asset.id, asset.path), NATIVE_TIMEOUT_MS);
             } catch (err) {
               if (isTimeoutError(err)) throw err;
@@ -996,7 +1021,8 @@ class PriorityThumbnailQueue {
           }
 
           if (!finalUrl) {
-            try {
+            let requeuedDeferred = false;
+      try {
               const captured = await renderVideoThumbnailDataUrl(fileUrl);
               dataUrl = captured.url;
               isRealRender = true;
@@ -1012,7 +1038,8 @@ class PriorityThumbnailQueue {
             }
           }
         } else if (asset.category === 'image') {
-          try {
+          let requeuedDeferred = false;
+      try {
             const captured = await renderImageThumbnailDataUrl(fileUrl);
             dataUrl = captured.url;
             isRealRender = true;
@@ -1027,7 +1054,8 @@ class PriorityThumbnailQueue {
             };
           } catch {
             if (api?.generateImageThumbnail) {
-              try {
+              let requeuedDeferred = false;
+      try {
                 finalUrl = await withTimeout(api.generateImageThumbnail(asset.id, asset.path), NATIVE_TIMEOUT_MS);
               } catch (err) {
                 if (isTimeoutError(err)) throw err;
@@ -1035,14 +1063,16 @@ class PriorityThumbnailQueue {
             }
           }
         } else if (asset.category === 'audio') {
-          try {
+          let requeuedDeferred = false;
+      try {
             const captured = await renderAudioWaveformThumbnailDataUrl(fileUrl, asset.extension);
             dataUrl = captured.url;
             isRealRender = true;
             sidecar = { audio: { duration: captured.duration } };
           } catch {
             if (api?.generateAudioThumbnail) {
-              try {
+              let requeuedDeferred = false;
+      try {
                 finalUrl = await withTimeout(api.generateAudioThumbnail(asset.id, asset.path), NATIVE_TIMEOUT_MS);
               } catch (err) {
                 if (isTimeoutError(err)) throw err;
@@ -1055,7 +1085,8 @@ class PriorityThumbnailQueue {
         } else {
           let deferredGpu = false;
           if (api?.generateModelThumbnail) {
-            try {
+            let requeuedDeferred = false;
+      try {
               finalUrl = await withTimeout(api.generateModelThumbnail(asset.id, asset.path), NATIVE_TIMEOUT_MS);
               if (finalUrl) isRealRender = true;
             } catch (err) {
@@ -1074,9 +1105,17 @@ class PriorityThumbnailQueue {
               this.cancelledIds.delete(asset.id);
               this.queuedIds.delete(asset.id);
               this.forceIds.delete(asset.id);
+              this.deferredRetries.delete(asset.id);
               this.emitStatus();
               continue;
             }
+            const retries = (this.deferredRetries.get(asset.id) || 0) + 1;
+            if (!this.pause3d && retries > 16) {
+              this.deferredRetries.delete(asset.id);
+              throw new Error('3D thumbnail GPU remained unavailable after retries');
+            }
+            this.deferredRetries.set(asset.id, retries);
+            requeuedDeferred = true;
             if (forced) {
               this.highPriorityQueue.unshift(asset);
               if (this.pause3d && !this.previewYielded) {
@@ -1097,7 +1136,8 @@ class PriorityThumbnailQueue {
         if (!finalUrl && dataUrl && shouldSave) {
           finalUrl = dataUrl;
           if (api?.saveThumbnail && typeof dataUrl === 'string' && dataUrl.startsWith('data:image')) {
-            try {
+            let requeuedDeferred = false;
+      try {
               const cachedPath = await api.saveThumbnail(asset.id, dataUrl);
               if (cachedPath) {
                 finalUrl = `${cachedPath.split('?')[0]}?t=${Date.now()}`;
@@ -1119,6 +1159,7 @@ class PriorityThumbnailQueue {
         this.completedOrFailed.add(asset.id);
         this.queuedIds.delete(asset.id);
         this.forceIds.delete(asset.id);
+        this.deferredRetries.delete(asset.id);
 
         asset.thumbnailUrl = finalUrl;
         asset.thumbnailStatus = 'ready';
@@ -1132,6 +1173,8 @@ class PriorityThumbnailQueue {
         if (isRealRender) {
           if (sidecar) persistSidecar(asset, sidecar);
           autoTagQueue.enqueue(asset, finalUrl);
+        } else {
+          autoTagQueue.notifyThumbnailUnavailable(asset.id);
         }
         jobLog.finishWork(jobId, 'completed');
       } catch (err) {
@@ -1144,7 +1187,8 @@ class PriorityThumbnailQueue {
           continue;
         }
       } finally {
-        if (this.cancelledIds.delete(asset.id)) {
+        this.cancelledIds.delete(asset.id);
+        if (!requeuedDeferred) {
           this.queuedIds.delete(asset.id);
           this.forceIds.delete(asset.id);
         }

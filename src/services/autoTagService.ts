@@ -91,6 +91,8 @@ class AutoTagQueue {
   /** In-memory only — used while the enable-AI prompt is open, and while the
    * naming modal is running inference, so tagging doesn't fight the same model. */
   private suspended = false;
+  /** True when tagging stalled because the configured Local AI model isn't downloaded yet. */
+  private waitingForModel = false;
 
   /**
    * User-triggered re-tag — "Regenerate Tags" in the context menu, or "Regenerate All
@@ -255,17 +257,34 @@ class AutoTagQueue {
     return out;
   }
 
+  /** Drop an asset from waitingForThumb if thumbnailing failed or produced only
+   * a placeholder icon so it never stalls the auto-tag counter forever. */
+  public notifyThumbnailUnavailable(assetId: string) {
+    if (!this.waitingForThumb.delete(assetId)) return;
+    this.queuedIds.delete(assetId);
+    this.seen.add(assetId);
+    this.emitStatus();
+  }
+
   /** StatusBar used to listen to this event; the jobs log now owns that UI. */
   private emitStatus() {
     const pending = this.queue.length + this.intake.length + this.waitingForThumb.size;
     jobLog.setQueueDepth('tags', pending, this.inFlight.size);
     const waiting = this.waitingForThumb.size;
-    jobLog.setHold(
-      'tags',
-      waiting > 0
-        ? `${waiting.toLocaleString()} waiting for a thumbnail before tagging`
-        : null
-    );
+    const settings = loadLocalAISettings();
+    let hold: string | null = null;
+    if (pending > 0) {
+      if (this.suspended) {
+        hold = 'Auto-tagging paused while name generation or AI setup is active';
+      } else if (this.waitingForModel) {
+        hold = 'Waiting for the Local AI model to finish downloading';
+      } else if (settings.autoTagPaused && !this.queue.some((item) => item.force === true)) {
+        hold = 'Automatic tagging is paused in Settings';
+      } else if (waiting > 0) {
+        hold = `${waiting.toLocaleString()} waiting for a thumbnail before tagging`;
+      }
+    }
+    jobLog.setHold('tags', hold);
     if (typeof window !== 'undefined') {
       window.dispatchEvent(
         new CustomEvent('autotag-status', {
@@ -332,6 +351,7 @@ class AutoTagQueue {
           if (outcome === 'not_ready') {
             // Model isn't on disk yet — leave the item queued and wait for a wake()
             // after download completes, instead of burning the one-shot attempted flag.
+            this.waitingForModel = true;
             jobLog.dismissWork(jobId);
             this.inFlight.delete(item.asset.id);
             this.inFlightAssets.delete(item.asset.id);
@@ -339,6 +359,7 @@ class AutoTagQueue {
             waitForWake = true;
             break;
           }
+          this.waitingForModel = false;
           this.queue.shift();
           this.queuedIds.delete(item.asset.id);
           jobLog.finishWork(jobId, 'completed');
@@ -371,11 +392,14 @@ class AutoTagQueue {
 
   /** Resume a queue that stalled because auto-tag was paused/disabled/suspended. */
   public wake() {
+    this.waitingForModel = false;
+    this.emitStatus();
     this.processNext();
   }
 
   public setSuspended(suspended: boolean) {
     this.suspended = suspended;
+    this.emitStatus();
     if (!suspended) this.processNext();
   }
 

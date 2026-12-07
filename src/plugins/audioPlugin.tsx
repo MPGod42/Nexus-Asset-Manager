@@ -39,6 +39,7 @@ interface AudioTrackInfo {
   channels: number;
   bitsPerSample?: number;
   duration: number;
+  streaming?: boolean;
   linearPeaks: number[];
   logPeaks: number[];
   dbPeaks: number[];
@@ -46,6 +47,8 @@ interface AudioTrackInfo {
 }
 
 const EMPTY_PEAKS: number[] = [];
+/** Files larger than 32 MiB stream via <audio> instead of decoding full PCM into RAM. */
+const MAX_FULL_DECODE_BYTES = 32 * 1024 * 1024;
 
 function formatTime(secs: number) {
   if (isNaN(secs) || secs < 0) return '0:00';
@@ -260,12 +263,15 @@ export const AudioPreview: React.FC<{ asset: Asset; onUpdateMetadata?: (m: Parti
   const playbackRateRef = useRef(playbackRate);
   playbackRateRef.current = playbackRate;
 
-  // Web Audio Graph References
+  // Web Audio Graph + Streaming Audio Element References
   const audioCtxRef = useRef<AudioContext | null>(null);
   const gainNodeRef = useRef<GainNode | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const sourceNodeRef = useRef<AudioBufferSourceNode | null>(null);
   const audioBufferRef = useRef<AudioBuffer | null>(null);
+  const streamAudioRef = useRef<HTMLAudioElement | null>(null);
+  const mediaSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
+  const isStreamingModeRef = useRef<boolean>(false);
   const startTimeRef = useRef<number>(0);
   const pauseOffsetRef = useRef<number>(0);
 
@@ -284,6 +290,10 @@ export const AudioPreview: React.FC<{ asset: Asset; onUpdateMetadata?: (m: Parti
     if (gainNodeRef.current && audioCtxRef.current) {
       gainNodeRef.current.gain.setValueAtTime(muted ? 0 : v, audioCtxRef.current.currentTime);
     }
+    if (streamAudioRef.current && !mediaSourceRef.current) {
+      streamAudioRef.current.volume = v;
+      streamAudioRef.current.muted = muted;
+    }
     saveAudioSettings({ volume: v, isMuted: muted });
   };
 
@@ -292,6 +302,9 @@ export const AudioPreview: React.FC<{ asset: Asset; onUpdateMetadata?: (m: Parti
     setIsMuted(next);
     if (gainNodeRef.current && audioCtxRef.current) {
       gainNodeRef.current.gain.setValueAtTime(next ? 0 : volume, audioCtxRef.current.currentTime);
+    }
+    if (streamAudioRef.current && !mediaSourceRef.current) {
+      streamAudioRef.current.muted = next;
     }
     saveAudioSettings({ isMuted: next });
   };
@@ -302,6 +315,9 @@ export const AudioPreview: React.FC<{ asset: Asset; onUpdateMetadata?: (m: Parti
     if (sourceNodeRef.current) {
       sourceNodeRef.current.loop = next;
     }
+    if (streamAudioRef.current) {
+      streamAudioRef.current.loop = next;
+    }
     saveAudioSettings({ isLooping: next });
   };
 
@@ -309,6 +325,9 @@ export const AudioPreview: React.FC<{ asset: Asset; onUpdateMetadata?: (m: Parti
     setPlaybackRate(rate);
     if (sourceNodeRef.current && audioCtxRef.current) {
       sourceNodeRef.current.playbackRate.setValueAtTime(rate, audioCtxRef.current.currentTime);
+    }
+    if (streamAudioRef.current) {
+      streamAudioRef.current.playbackRate = rate;
     }
     saveAudioSettings({ playbackRate: rate });
   };
@@ -326,7 +345,7 @@ export const AudioPreview: React.FC<{ asset: Asset; onUpdateMetadata?: (m: Parti
     return () => window.removeEventListener('resize', checkOverflow);
   }, [asset.name]);
 
-  // Stop currently playing source node
+  // Stop currently playing source node and any streaming <audio> element
   const stopSourceNode = useCallback(() => {
     if (sourceNodeRef.current) {
       try {
@@ -338,11 +357,43 @@ export const AudioPreview: React.FC<{ asset: Asset; onUpdateMetadata?: (m: Parti
       }
       sourceNodeRef.current = null;
     }
+    if (streamAudioRef.current) {
+      try {
+        streamAudioRef.current.pause();
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
+  const teardownStreamAudio = useCallback(() => {
+    if (mediaSourceRef.current) {
+      try {
+        mediaSourceRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      mediaSourceRef.current = null;
+    }
+    if (streamAudioRef.current) {
+      try {
+        streamAudioRef.current.onloadedmetadata = null;
+        streamAudioRef.current.onended = null;
+        streamAudioRef.current.onerror = null;
+        streamAudioRef.current.pause();
+        streamAudioRef.current.removeAttribute('src');
+        streamAudioRef.current.load();
+      } catch {
+        // ignore
+      }
+      streamAudioRef.current = null;
+    }
+    isStreamingModeRef.current = false;
   }, []);
 
   // Ensure AudioContext and Gain/Analyser graph is initialized
   const getAudioContext = useCallback(() => {
-    if (!audioCtxRef.current) {
+    if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
       const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
       const ctx = new AudioCtx();
       const gainNode = ctx.createGain();
@@ -361,10 +412,28 @@ export const AudioPreview: React.FC<{ asset: Asset; onUpdateMetadata?: (m: Parti
     return audioCtxRef.current;
   }, []);
 
-  // Load and decode audio file
+  // Always close AudioContext and release streaming media on unmount so music
+  // can never keep playing after switching or exiting a preview.
+  useEffect(() => {
+    return () => {
+      stopSourceNode();
+      teardownStreamAudio();
+      audioBufferRef.current = null;
+      const ctx = audioCtxRef.current;
+      audioCtxRef.current = null;
+      gainNodeRef.current = null;
+      analyserRef.current = null;
+      if (ctx && ctx.state !== 'closed') {
+        ctx.close().catch(() => {});
+      }
+    };
+  }, [stopSourceNode, teardownStreamAudio]);
+
+  // Load and decode audio file (or stream directly for large files)
   useEffect(() => {
     let isCancelled = false;
     let analysis: { cancel: () => void } | null = null;
+    const abortController = new AbortController();
     setLoading(true);
     setError(null);
     setIsPlaying(false);
@@ -372,12 +441,93 @@ export const AudioPreview: React.FC<{ asset: Asset; onUpdateMetadata?: (m: Parti
     setDuration(0);
     setTrackInfo(null);
     waveformLayersRef.current = null;
+    audioBufferRef.current = null;
     pauseOffsetRef.current = 0;
     if (sliderRef.current) sliderRef.current.value = '0';
     if (timeLabelRef.current) timeLabelRef.current.textContent = '0:00';
     if (remainingLabelRef.current) remainingLabelRef.current.textContent = '-0:00';
     if (tooltipRef.current) tooltipRef.current.style.display = 'none';
     stopSourceNode();
+    teardownStreamAudio();
+
+    const setupStreamingPlayback = (targetUrl: string) => {
+      const audioEl = new Audio();
+      audioEl.crossOrigin = 'anonymous';
+      audioEl.preload = 'metadata';
+      audioEl.loop = isLoopingRef.current;
+      audioEl.playbackRate = playbackRateRef.current;
+      audioEl.src = targetUrl;
+
+      isStreamingModeRef.current = true;
+      streamAudioRef.current = audioEl;
+
+      try {
+        const ctx = getAudioContext();
+        const mediaSource = ctx.createMediaElementSource(audioEl);
+        if (gainNodeRef.current) {
+          mediaSource.connect(gainNodeRef.current);
+        } else {
+          mediaSource.connect(ctx.destination);
+        }
+        mediaSourceRef.current = mediaSource;
+      } catch {
+        // Fallback to direct HTMLAudioElement volume control if Web Audio hookup fails.
+        audioEl.volume = volumeRef.current;
+        audioEl.muted = isMutedRef.current;
+      }
+
+      audioEl.onloadedmetadata = () => {
+        if (isCancelled) return;
+        const dur = isFinite(audioEl.duration) ? audioEl.duration : 0;
+        setDuration(dur);
+        if (remainingLabelRef.current) remainingLabelRef.current.textContent = `-${formatTime(dur)}`;
+        if (sliderRef.current) {
+          sliderRef.current.max = String(dur || 100);
+          sliderRef.current.value = '0';
+        }
+        setTrackInfo({
+          formatName: `${ext.toUpperCase()} Stream`,
+          sampleRate: audioCtxRef.current?.sampleRate || 48000,
+          channels: 2,
+          duration: dur,
+          streaming: true,
+          linearPeaks: EMPTY_PEAKS,
+          logPeaks: EMPTY_PEAKS,
+          dbPeaks: EMPTY_PEAKS,
+          spectrogram: []
+        });
+        if (onUpdateMetadataRef.current && dur > 0 && (!asset.metadata?.audio?.duration || Math.abs((asset.metadata?.audio?.duration || 0) - dur) > 0.5)) {
+          onUpdateMetadataRef.current({
+            audio: {
+              duration: dur,
+              sampleRate: audioCtxRef.current?.sampleRate || 48000,
+              channels: 2
+            }
+          });
+        }
+        setLoading(false);
+      };
+
+      audioEl.onended = () => {
+        if (isCancelled || isLoopingRef.current) return;
+        setIsPlaying(false);
+        pauseOffsetRef.current = 0;
+        currentTimeRef.current = 0;
+        if (sliderRef.current) sliderRef.current.value = '0';
+        if (timeLabelRef.current) timeLabelRef.current.textContent = '0:00';
+        if (remainingLabelRef.current) {
+          remainingLabelRef.current.textContent = `-${formatTime(durationRef.current)}`;
+        }
+      };
+
+      audioEl.onerror = () => {
+        if (isCancelled) return;
+        setError('Unsupported audio codec or unable to stream file.');
+        setLoading(false);
+      };
+
+      audioEl.load();
+    };
 
     async function loadAudio() {
       try {
@@ -386,9 +536,38 @@ export const AudioPreview: React.FC<{ asset: Asset; onUpdateMetadata?: (m: Parti
           throw new Error('Invalid audio path');
         }
 
-        const response = await fetch(targetUrl);
+        // Check size up front so huge multi-hundred-MB / multi-GB audio files
+        // stream instantaneously without decoding gigabytes of PCM into RAM.
+        let fileSize = asset.size || 0;
+        if (fileSize <= 0) {
+          try {
+            const headRes = await fetch(targetUrl, {
+              method: 'HEAD',
+              signal: abortController.signal
+            });
+            if (isCancelled) return;
+            const cl = headRes.headers.get('content-length');
+            if (cl) fileSize = Number(cl) || 0;
+          } catch {
+            // HEAD optional; proceed to normal fetch.
+          }
+        }
+        if (isCancelled) return;
+
+        if (fileSize > MAX_FULL_DECODE_BYTES) {
+          setupStreamingPlayback(targetUrl);
+          return;
+        }
+
+        const response = await fetch(targetUrl, { signal: abortController.signal });
         if (!response.ok) {
           throw new Error(`Failed to load file: HTTP ${response.status}`);
+        }
+        const clHeader = Number(response.headers.get('content-length') || '0');
+        if (clHeader > MAX_FULL_DECODE_BYTES) {
+          abortController.abort();
+          setupStreamingPlayback(targetUrl);
+          return;
         }
         const arrayBuffer = await response.arrayBuffer();
         if (isCancelled) return;
@@ -417,7 +596,9 @@ export const AudioPreview: React.FC<{ asset: Asset; onUpdateMetadata?: (m: Parti
         // Standard decode for MP3, FLAC, OGG, AAC, and standard WAVs
         if (!decodedBuffer) {
           try {
-            decodedBuffer = await ctx.decodeAudioData(arrayBuffer.slice(0));
+            // Only clone buffer if WAV fallback might still be needed.
+            const decodeInput = ext === 'wav' || ext === 'wave' ? arrayBuffer.slice(0) : arrayBuffer;
+            decodedBuffer = await ctx.decodeAudioData(decodeInput);
             sampleRate = decodedBuffer.sampleRate;
             channels = decodedBuffer.numberOfChannels;
             channelData = [];
@@ -425,8 +606,8 @@ export const AudioPreview: React.FC<{ asset: Asset; onUpdateMetadata?: (m: Parti
               channelData.push(decodedBuffer.getChannelData(c));
             }
           } catch (decodeErr) {
-            console.warn('Native decodeAudioData failed, checking WAV parser fallback:', decodeErr);
-            const parsedFallback = parseWav(arrayBuffer);
+            console.warn('Native decodeAudioData failed, checking fallbacks:', decodeErr);
+            const parsedFallback = ext === 'wav' || ext === 'wave' ? parseWav(arrayBuffer) : null;
             if (parsedFallback) {
               channelData = parsedFallback.channelData;
               sampleRate = parsedFallback.header.sampleRate;
@@ -435,7 +616,9 @@ export const AudioPreview: React.FC<{ asset: Asset; onUpdateMetadata?: (m: Parti
               formatName = `WAV ${parsedFallback.header.formatName}`;
               decodedBuffer = createAudioBuffer(ctx, channelData, sampleRate);
             } else {
-              throw new Error('Unsupported audio codec or file corrupted.');
+              // Fall back to streaming <audio> element before giving up.
+              setupStreamingPlayback(targetUrl);
+              return;
             }
           }
         }
@@ -486,7 +669,7 @@ export const AudioPreview: React.FC<{ asset: Asset; onUpdateMetadata?: (m: Parti
 
         setLoading(false);
       } catch (err: any) {
-        if (!isCancelled) {
+        if (!isCancelled && err?.name !== 'AbortError') {
           console.error('Audio loading error:', err);
           setError(err.message || 'Cannot decode audio format or unsupported codec.');
           setLoading(false);
@@ -498,13 +681,35 @@ export const AudioPreview: React.FC<{ asset: Asset; onUpdateMetadata?: (m: Parti
 
     return () => {
       isCancelled = true;
+      abortController.abort();
       analysis?.cancel();
       stopSourceNode();
+      teardownStreamAudio();
     };
-  }, [asset.id, asset.path, ext, getAudioContext, stopSourceNode]);
+  }, [asset.id, asset.path, asset.size, ext, getAudioContext, stopSourceNode, teardownStreamAudio]);
 
   // Start playback from a given offset
   const startPlaybackAt = useCallback((offset: number) => {
+    if (isStreamingModeRef.current && streamAudioRef.current) {
+      const audioEl = streamAudioRef.current;
+      const ctx = audioCtxRef.current;
+      if (ctx && ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
+      const dur = isFinite(audioEl.duration) ? audioEl.duration : durationRef.current;
+      const clampedOffset = Math.max(0, Math.min(offset, dur || offset));
+      try {
+        audioEl.currentTime = clampedOffset;
+      } catch {
+        // ignore seek before ready
+      }
+      audioEl.loop = isLoopingRef.current;
+      audioEl.playbackRate = playbackRateRef.current;
+      pauseOffsetRef.current = clampedOffset;
+      audioEl.play().then(() => setIsPlaying(true)).catch(() => {});
+      return;
+    }
+
     const ctx = getAudioContext();
     const buffer = audioBufferRef.current;
     if (!ctx || !buffer) return;
@@ -772,13 +977,20 @@ export const AudioPreview: React.FC<{ asset: Asset; onUpdateMetadata?: (m: Parti
     const render = () => {
       if (!isRunning) return;
 
-      if (isPlayingRef.current && audioCtxRef.current && !isScrubbingRef.current) {
-        const elapsed = (audioCtxRef.current.currentTime - startTimeRef.current) * playbackRateRef.current;
-        const dur = durationRef.current;
-        const cur = isLoopingRef.current && dur > 0 ? (elapsed % dur) : Math.min(elapsed, dur);
-        pauseOffsetRef.current = cur;
-        currentTimeRef.current = cur;
-        syncTimeUi(cur);
+      if (isPlayingRef.current && !isScrubbingRef.current) {
+        if (isStreamingModeRef.current && streamAudioRef.current) {
+          const cur = streamAudioRef.current.currentTime || 0;
+          pauseOffsetRef.current = cur;
+          currentTimeRef.current = cur;
+          syncTimeUi(cur);
+        } else if (audioCtxRef.current) {
+          const elapsed = (audioCtxRef.current.currentTime - startTimeRef.current) * playbackRateRef.current;
+          const dur = durationRef.current;
+          const cur = isLoopingRef.current && dur > 0 ? (elapsed % dur) : Math.min(elapsed, dur);
+          pauseOffsetRef.current = cur;
+          currentTimeRef.current = cur;
+          syncTimeUi(cur);
+        }
       }
 
       const dpr = window.devicePixelRatio || 1;
@@ -815,7 +1027,31 @@ export const AudioPreview: React.FC<{ asset: Asset; onUpdateMetadata?: (m: Parti
       const progress = dur > 0 ? currentTimeRef.current / dur : 0;
       const progressX = progress * width;
 
-      if (mode === 'spectrogram') {
+      if (info?.streaming) {
+        // Large-file streaming mode: render live FFT spectrum when playing, or a
+        // lightweight progress rail when paused (zero full-track PCM decode).
+        drawStaticOverlays('waveform', width, height);
+        const analyser = analyserRef.current;
+        if (analyser && isPlayingRef.current) {
+          analyser.getByteFrequencyData(fftData);
+          const barCount = 56;
+          const barW = (width - 24) / barCount;
+          for (let i = 0; i < barCount; i++) {
+            const mag = fftData[Math.min(fftData.length - 1, i * 2)] / 255;
+            const barH = Math.max(3, mag * (height * 0.72));
+            const bx = 12 + i * barW;
+            const by = (height - barH) / 2;
+            ctx.fillStyle = bx <= progressX ? 'rgba(96, 165, 250, 0.85)' : 'rgba(148, 163, 184, 0.4)';
+            ctx.fillRect(bx, by, Math.max(2, barW - 2), barH);
+          }
+        } else {
+          ctx.fillStyle = 'rgba(148, 163, 184, 0.5)';
+          ctx.font = '11px "Segoe UI", sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText('Streaming mode (large audio file) — press Play for live spectrum', width / 2, height / 2);
+        }
+      } else if (mode === 'spectrogram') {
         const offscreen = offscreenSpecCanvasRef.current;
         if (offscreen) {
           ctx.imageSmoothingEnabled = true;

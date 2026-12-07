@@ -441,10 +441,12 @@ export class JobLog {
 
     const remainingDirs = Math.max(0, (progress.totalDirs || 0) - (progress.scannedDirs || 0));
     // While crawling we don't know remaining work — the running job is the signal.
+    // `remainingDirs` and `queueRemaining` both measure remaining dirs, so take max
+    // rather than adding them (which previously double-counted the discovery queue).
     const queued =
       progress.phase === 'discovering'
         ? 0
-        : remainingDirs + Math.max(0, progress.queueRemaining || 0);
+        : Math.max(remainingDirs, Math.max(0, progress.queueRemaining || 0));
     discovery.queued = queued;
 
     if (
@@ -474,11 +476,41 @@ export class JobLog {
     this.finishDiscovery(folderPath, 'interrupted', reason);
   }
 
+  /** Reconcile active discovery jobs against the authoritative folder statuses.
+   * Any discovery entry whose folder is no longer `'scanning'` is cleaned up so
+   * stale counts can never linger after a fast scan or restart. */
+  reconcileDiscoveryFolders(scanningFolderPaths: Iterable<string>): void {
+    const active = new Set<string>();
+    for (const p of scanningFolderPaths) {
+      const key = AssetFilter.canonicalPath(p) || p;
+      if (key) active.add(key);
+    }
+    let changed = false;
+    for (const [key, discovery] of [...this.discoveryJobs]) {
+      if (!active.has(key)) {
+        this.discoveryJobs.delete(key);
+        this.finishWork(discovery.id, 'completed');
+        changed = true;
+      }
+    }
+    if (changed || (this.discoveryJobs.size === 0 && this.queued.discovery > 0)) {
+      this.recomputeDiscoveryQueue();
+      this.scheduleNotify();
+    }
+  }
+
   private finishDiscovery(folderPath: string, status: 'completed' | 'interrupted', reason?: string): void {
     const key = AssetFilter.canonicalPath(folderPath) || folderPath;
     const discovery = this.discoveryJobs.get(key);
-    if (!discovery) return;
+    if (!discovery) {
+      if (this.discoveryJobs.size === 0 && this.queued.discovery > 0) {
+        this.recomputeDiscoveryQueue();
+        this.scheduleNotify();
+      }
+      return;
+    }
     this.discoveryJobs.delete(key);
+    this.recomputeDiscoveryQueue();
     this.finishWork(discovery.id, status, reason);
   }
 

@@ -102,6 +102,9 @@ export const App: React.FC = () => {
       if (assetNeedsThumbnail(asset)) {
         if (!queuedPendingThumbsRef.current.has(asset.id)) {
           queuedPendingThumbsRef.current.add(asset.id);
+          if (asset.thumbnailStatus === 'pending' && !asset.thumbnailUrl) {
+            thumbnailQueue.invalidate(asset.id);
+          }
           thumbs.push(asset);
         }
       } else {
@@ -123,10 +126,12 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     jobLog.setMountedFolders(assetManager.folders.map((f) => f.path));
-    // Rehydrate scans that survived an app restart before their next native
-    // progress event arrives. The database remains the source of truth.
+    // Reconcile discovery jobs with authoritative folder statuses so stale
+    // discovery rows or counts can never linger once folders go idle.
+    const scanningPaths: string[] = [];
     for (const folder of assetManager.folders) {
       if (folder.status === 'scanning') {
+        scanningPaths.push(folder.path);
         jobLog.syncDiscovery({
           isIndexing: true,
           folderPath: folder.path,
@@ -138,6 +143,7 @@ export const App: React.FC = () => {
         });
       }
     }
+    jobLog.reconcileDiscoveryFolders(scanningPaths);
   }, [assetManager.folders]);
 
   // Indexing progress is already in React state; mirror it into the job log so
@@ -239,7 +245,7 @@ export const App: React.FC = () => {
 
         assetManager.addFolder(effectiveFolder);
         if (api?.saveMountedFolders) {
-          api.saveMountedFolders(nextFolders);
+          await api.saveMountedFolders(nextFolders);
         }
 
         filtering.setFilterCriteria({

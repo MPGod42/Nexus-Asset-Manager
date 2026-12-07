@@ -104,6 +104,7 @@ export function useAssetManager(host: IHostAPI): AssetManagerState & AssetManage
           ...prev,
           assets,
           folders,
+          indexingProgress: aggregateIndexingProgress(folders),
           isLoading: false,
           error: null
         }));
@@ -223,10 +224,25 @@ export function useAssetManager(host: IHostAPI): AssetManagerState & AssetManage
               totalDirs,
               scannedDirs,
               scanProgress: totalDirs && totalDirs > 0
-                ? Math.min(100, Math.round(((scannedDirs || 0) / totalDirs) * 100))
+                ? Math.min(99, Math.floor(((scannedDirs || 0) / totalDirs) * 100))
                 : f.scanProgress
             };
           });
+        } else if (progress.folderPath && !progress.isIndexing && progress.phase === 'idle') {
+          const normTarget = AssetFilter.canonicalPath(progress.folderPath);
+          folders = folders.map(f =>
+            AssetFilter.canonicalPath(f.path) === normTarget
+              ? {
+                  ...f,
+                  status: 'idle' as const,
+                  assetCount: typeof progress.totalFound === 'number' ? progress.totalFound : f.assetCount,
+                  totalDirs: progress.totalDirs ?? f.totalDirs,
+                  scannedDirs: progress.totalDirs ?? f.totalDirs,
+                  scanProgress: 100
+                }
+              : f
+          );
+          jobLog.completeDiscovery(progress.folderPath);
         }
         // Progress is emitted per mounted root. A terminal update for root A
         // must not clear the library-wide indicator while root B is scanning.
@@ -234,7 +250,9 @@ export function useAssetManager(host: IHostAPI): AssetManagerState & AssetManage
         return {
           ...prev,
           folders,
-          indexingProgress: { ...progress, isIndexing: hasActiveScan }
+          indexingProgress: hasActiveScan
+            ? (progress.isIndexing ? { ...progress, isIndexing: true } : aggregateIndexingProgress(folders))
+            : { isIndexing: false, totalFound: 0, processed: 0, phase: 'idle' }
         };
       });
     });
@@ -381,17 +399,14 @@ export function useAssetManager(host: IHostAPI): AssetManagerState & AssetManage
   }, []);
 
   const removeFolder = useCallback((folderId: string) => {
-    setState(prev => ({
-      ...prev,
-      folders: prev.folders.filter(f => f.id !== folderId),
-      indexingProgress: prev.folders.find(f => f.id === folderId)
-        ? {
-            ...prev.indexingProgress,
-            isIndexing: prev.folders.length > 1 ? prev.indexingProgress.isIndexing : false,
-            phase: prev.folders.length > 1 ? prev.indexingProgress.phase : 'idle'
-          }
-        : prev.indexingProgress
-    }));
+    setState(prev => {
+      const nextFolders = prev.folders.filter(f => f.id !== folderId);
+      return {
+        ...prev,
+        folders: nextFolders,
+        indexingProgress: aggregateIndexingProgress(nextFolders)
+      };
+    });
   }, []);
 
   const resetLibrary = useCallback(() => {

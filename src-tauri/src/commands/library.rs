@@ -91,8 +91,10 @@ pub async fn library_get_initial_state(
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
     let db = state.db.clone();
+    let sync = state.sync.clone();
     let thumb_dir = state.sync.get_cache_dir();
     tokio::task::spawn_blocking(move || {
+        sync.heal_stale_scanning_folders();
         let (mut assets, folders) = {
             let db = db.lock().unwrap();
             (db.get_assets_in_mounted_folders(), db.get_mounted_folders())
@@ -123,6 +125,9 @@ pub async fn library_get_initial_state(
                 }
             }
         }
+        // Start startup reconciliation AFTER capturing the initial snapshot and
+        // once the frontend has mounted its Tauri event listeners.
+        sync.ensure_startup_reconciliation();
         serde_json::json!({ "assets": assets, "folders": folders })
     })
     .await

@@ -1,4 +1,6 @@
 use std::ffi::c_void;
+use std::fs::File;
+use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::Mutex;
@@ -14,12 +16,12 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::PropertiesSystem::{
-    IInitializeWithFile, IInitializeWithFile_Impl, IInitializeWithStream,
-    IInitializeWithStream_Impl,
+    IInitializeWithFile, IInitializeWithFile_Impl,
 };
 use windows::Win32::UI::Shell::{
-    IPreviewHandler, IPreviewHandlerFrame, IPreviewHandlerVisuals, IPreviewHandlerVisuals_Impl,
-    IPreviewHandler_Impl,
+    BHID_Stream, IInitializeWithItem, IInitializeWithItem_Impl, IPreviewHandler,
+    IPreviewHandlerFrame, IPreviewHandlerVisuals, IPreviewHandlerVisuals_Impl,
+    IPreviewHandler_Impl, IShellItem, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
 };
 use windows::Win32::UI::WindowsAndMessaging::MSG;
 
@@ -27,7 +29,10 @@ use crate::hwnd::{self, PreviewUi};
 use crate::log;
 use crate::{add_object, release_object};
 
-const MAX_STREAM: u64 = 250 * 1024 * 1024;
+/// Cap ONLY for virtual non-filesystem Shell items (e.g. files inside a `.zip`)
+/// that must be copied out of an `IStream` to a temporary file. Local files use
+/// `SIGDN_FILESYSPATH` / `IInitializeWithFile` with zero copying and no size cap.
+const MAX_VIRTUAL_STREAM: u64 = 256 * 1024 * 1024;
 
 struct HandlerInner {
     parent: HWND,
@@ -36,7 +41,6 @@ struct HandlerInner {
     frame: Option<IPreviewHandlerFrame>,
     file_path: Option<String>,
     temp_path: Option<String>,
-    file_bytes: Option<Vec<u8>>,
     file_name: Option<String>,
     background: u32,
     text: u32,
@@ -60,6 +64,12 @@ impl HandlerInner {
                 drop(boxed);
             }
             self.ui = 0;
+        }
+    }
+
+    fn clear_temp_file(&mut self) {
+        if let Some(temp) = self.temp_path.take() {
+            let _ = std::fs::remove_file(temp);
         }
     }
 
@@ -92,22 +102,12 @@ impl HandlerInner {
     fn do_preview(&mut self) {
         self.ensure_ui();
         self.update_host();
-        let bytes = self.file_bytes.clone();
-        let name = self.file_name.clone();
         let file_path = self.file_path.clone();
         let temp_path = self.temp_path.clone();
         if let Some(ui) = self.ui_mut() {
-            // Prefer a path whenever one is available.  Stream initialization
-            // also creates a temporary path; using it lets the shared WebView2
-            // route render documents and media instead of sending them through
-            // the legacy native-only byte fallback.
             if let Some(path) = file_path {
                 log::write(&format!("DoPreview path={path}"));
                 ui.load_asset_path(Some(&path));
-            } else if let Some(bytes) = bytes {
-                let name = name.unwrap_or_else(|| "model".into());
-                log::write(&format!("DoPreview bytes={} name={name}", bytes.len()));
-                ui.load_asset_bytes(&bytes, &name);
             } else if let Some(path) = temp_path {
                 log::write(&format!("DoPreview temp={path}"));
                 ui.load_asset_path(Some(&path));
@@ -121,11 +121,8 @@ impl HandlerInner {
 
     fn unload(&mut self) {
         self.destroy_ui();
-        if let Some(temp) = self.temp_path.take() {
-            let _ = std::fs::remove_file(temp);
-        }
+        self.clear_temp_file();
         self.file_path = None;
-        self.file_bytes = None;
         self.file_name = None;
     }
 
@@ -138,10 +135,16 @@ impl HandlerInner {
     }
 }
 
+/// Implement `IInitializeWithItem` and `IInitializeWithFile` (NOT
+/// `IInitializeWithStream`): Windows Explorer queries `IInitializeWithStream`
+/// first when present, which forced Explorer to copy entire multi-GB movies and
+/// 3D models over COM IPC into RAM and `%TEMP%`. With `IInitializeWithItem`,
+/// local files pass their direct path with zero copying and no size limit, while
+/// virtual items (e.g. inside `.zip`) still stream via `BHID_Stream`.
 #[implement(
     IPreviewHandler,
+    IInitializeWithItem,
     IInitializeWithFile,
-    IInitializeWithStream,
     IOleWindow,
     IObjectWithSite,
     IPreviewHandlerVisuals
@@ -168,7 +171,6 @@ impl PreviewHandler {
                 frame: None,
                 file_path: None,
                 temp_path: None,
-                file_bytes: None,
                 file_name: None,
                 background: 0x0014120F,
                 text: 0x00B8A394,
@@ -177,21 +179,29 @@ impl PreviewHandler {
         }
     }
 
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, HandlerInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn ui<F: FnOnce(&mut HandlerInner)>(&self, f: F) {
         hwnd::run_on_window(self.marshal_hwnd, self.thread_id, || {
-            if let Ok(mut g) = self.inner.lock() {
-                f(&mut g);
-            } else if let Ok(mut g) = self.inner.lock() {
-                f(&mut g);
-            }
+            let mut g = self.lock_inner();
+            f(&mut g);
         });
     }
 
     fn catch<T: Default>(f: impl FnOnce() -> windows::core::Result<T>) -> windows::core::Result<T> {
         match catch_unwind(AssertUnwindSafe(f)) {
             Ok(r) => r,
-            Err(_) => {
-                log::write("COM method panic");
+            Err(payload) => {
+                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "unknown panic payload".to_string()
+                };
+                log::write(&format!("COM method panic: {msg}"));
                 Err(E_FAIL.into())
             }
         }
@@ -208,6 +218,67 @@ impl Drop for PreviewHandler {
     }
 }
 
+impl IInitializeWithItem_Impl for PreviewHandler_Impl {
+    fn Initialize(&self, psi: Option<&IShellItem>, _grfmode: u32) -> windows::core::Result<()> {
+        PreviewHandler::catch(|| {
+            let Some(item) = psi else {
+                return Err(E_INVALIDARG.into());
+            };
+            unsafe {
+                // Fast zero-copy path for all local & network filesystem items.
+                if let Ok(pwstr) = item.GetDisplayName(SIGDN_FILESYSPATH) {
+                    let path = pwstr.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(pwstr.0 as *const c_void));
+                    if !path.is_empty() && Path::new(&path).is_file() {
+                        let name = Path::new(&path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&path)
+                            .to_string();
+                        {
+                            let mut g = self.this.lock_inner();
+                            g.clear_temp_file();
+                            g.file_path = Some(path.clone());
+                            g.file_name = Some(name);
+                        }
+                        log::write(&format!("InitializeWithItem path={path}"));
+                        return Ok(());
+                    }
+                }
+
+                // Fallback for virtual Shell items (e.g. inside a `.zip` folder):
+                // stream in 64 KiB chunks directly to disk without buffering in RAM.
+                let display_name = item
+                    .GetDisplayName(SIGDN_NORMALDISPLAY)
+                    .ok()
+                    .map(|pwstr| {
+                        let s = pwstr.to_string().unwrap_or_default();
+                        CoTaskMemFree(Some(pwstr.0 as *const c_void));
+                        s
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "preview".to_string());
+
+                let stream: IStream = item
+                    .BindToHandler(None, &BHID_Stream)
+                    .map_err(|_| windows::core::Error::from(E_FAIL))?;
+                let (temp_path, name, written) = copy_stream_to_temp(&stream, &display_name)?;
+                {
+                    let mut g = self.this.lock_inner();
+                    g.clear_temp_file();
+                    g.file_name = Some(name.clone());
+                    g.file_path = Some(temp_path.clone());
+                    g.temp_path = Some(temp_path);
+                }
+                log::write(&format!(
+                    "InitializeWithItem virtual stream copied {written} bytes as {name}"
+                ));
+            }
+            Ok(())
+        })
+    }
+}
+
 impl IInitializeWithFile_Impl for PreviewHandler_Impl {
     fn Initialize(&self, pszfilepath: &PCWSTR, _grfmode: u32) -> windows::core::Result<()> {
         PreviewHandler::catch(|| {
@@ -217,10 +288,11 @@ impl IInitializeWithFile_Impl for PreviewHandler_Impl {
                 .and_then(|n| n.to_str())
                 .unwrap_or(&path)
                 .to_string();
-            if let Ok(mut g) = self.this.inner.lock() {
+            {
+                let mut g = self.this.lock_inner();
+                g.clear_temp_file();
                 g.file_path = Some(path.clone());
                 g.file_name = Some(name);
-                g.file_bytes = None;
             }
             log::write(&format!("InitializeWithFile {path}"));
             Ok(())
@@ -228,77 +300,86 @@ impl IInitializeWithFile_Impl for PreviewHandler_Impl {
     }
 }
 
-impl IInitializeWithStream_Impl for PreviewHandler_Impl {
-    fn Initialize(&self, pstream: Option<&IStream>, _grfmode: u32) -> windows::core::Result<()> {
-        PreviewHandler::catch(|| {
-            let Some(stream) = pstream else {
-                return Err(E_INVALIDARG.into());
-            };
-            unsafe {
-                let mut stat = STATSTG::default();
-                stream
-                    .Stat(&mut stat, STATFLAG_DEFAULT)
-                    .map_err(|_| windows::core::Error::from(E_FAIL))?;
-                let mut name = if !stat.pwcsName.is_null() {
-                    let s = stat.pwcsName.to_string().unwrap_or_else(|_| "model".into());
-                    CoTaskMemFree(Some(stat.pwcsName.0 as *const c_void));
-                    Path::new(&s)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("model")
-                        .to_string()
-                } else {
-                    "model".to_string()
-                };
-                let size = stat.cbSize;
-                if size == 0 || size > MAX_STREAM {
-                    return Err(E_FAIL.into());
-                }
-                let mut buffer = vec![0u8; size as usize];
-                let mut total = 0usize;
-                while total < buffer.len() {
-                    let chunk = (buffer.len() - total).min(64 * 1024) as u32;
-                    let mut read = 0u32;
-                    let hr = stream.Read(
-                        buffer[total..].as_mut_ptr() as *mut c_void,
-                        chunk,
-                        Some(&mut read),
-                    );
-                    if hr.is_err() || read == 0 {
-                        break;
-                    }
-                    total += read as usize;
-                }
-                if total == 0 {
-                    return Err(E_FAIL.into());
-                }
-                buffer.truncate(total);
-                if Path::new(&name).extension().is_none() {
-                    name.push_str(&guess_extension(&buffer));
-                }
-                let ext = Path::new(&name)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| format!(".{e}"))
-                    .unwrap_or_else(|| ".bin".into());
-                let temp =
-                    std::env::temp_dir().join(format!("nexus-preview-{}{ext}", uuid_simple()));
-                let _ = std::fs::write(&temp, &buffer);
-                let temp_s = temp.to_string_lossy().into_owned();
-                let nread = buffer.len();
-                if let Ok(mut g) = self.this.inner.lock() {
-                    g.file_name = Some(name.clone());
-                    g.file_bytes = Some(buffer);
-                    g.file_path = Some(temp_s.clone());
-                    g.temp_path = Some(temp_s);
-                }
-                log::write(&format!(
-                    "InitializeWithStream read {nread} bytes as {name}"
-                ));
-            }
-            Ok(())
-        })
+unsafe fn copy_stream_to_temp(
+    stream: &IStream,
+    fallback_name: &str,
+) -> windows::core::Result<(String, String, u64)> {
+    let mut stat = STATSTG::default();
+    stream
+        .Stat(&mut stat, STATFLAG_DEFAULT)
+        .map_err(|_| windows::core::Error::from(E_FAIL))?;
+    let mut name = if !stat.pwcsName.is_null() {
+        let s = stat
+            .pwcsName
+            .to_string()
+            .unwrap_or_else(|_| fallback_name.to_string());
+        CoTaskMemFree(Some(stat.pwcsName.0 as *const c_void));
+        Path::new(&s)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(fallback_name)
+            .to_string()
+    } else {
+        fallback_name.to_string()
+    };
+
+    if stat.cbSize == 0 || stat.cbSize > MAX_VIRTUAL_STREAM {
+        log::write(&format!(
+            "Virtual stream skipped (size={} bytes > {} MB limit)",
+            stat.cbSize,
+            MAX_VIRTUAL_STREAM / (1024 * 1024)
+        ));
+        return Err(E_FAIL.into());
     }
+
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut first_read = 0u32;
+    let hr = stream.Read(
+        chunk.as_mut_ptr() as *mut c_void,
+        chunk.len() as u32,
+        Some(&mut first_read),
+    );
+    if hr.is_err() || first_read == 0 {
+        return Err(E_FAIL.into());
+    }
+    if Path::new(&name).extension().is_none() {
+        name.push_str(&guess_extension(&chunk[..first_read as usize]));
+    }
+    let ext = Path::new(&name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_else(|| ".bin".into());
+    let temp = std::env::temp_dir().join(format!("nexus-preview-{}{ext}", uuid_simple()));
+    let mut file = File::create(&temp).map_err(|_| windows::core::Error::from(E_FAIL))?;
+    if file.write_all(&chunk[..first_read as usize]).is_err() {
+        let _ = std::fs::remove_file(&temp);
+        return Err(E_FAIL.into());
+    }
+    let mut total = first_read as u64;
+    loop {
+        let mut read = 0u32;
+        let hr = stream.Read(
+            chunk.as_mut_ptr() as *mut c_void,
+            chunk.len() as u32,
+            Some(&mut read),
+        );
+        if hr.is_err() || read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        if total > MAX_VIRTUAL_STREAM {
+            drop(file);
+            let _ = std::fs::remove_file(&temp);
+            return Err(E_FAIL.into());
+        }
+        if file.write_all(&chunk[..read as usize]).is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(&temp);
+            return Err(E_FAIL.into());
+        }
+    }
+    Ok((temp.to_string_lossy().into_owned(), name, total))
 }
 
 impl IPreviewHandler_Impl for PreviewHandler_Impl {
@@ -309,7 +390,8 @@ impl IPreviewHandler_Impl for PreviewHandler_Impl {
             } else {
                 unsafe { *prc }
             };
-            if let Ok(mut g) = self.this.inner.lock() {
+            {
+                let mut g = self.this.lock_inner();
                 g.parent = hwnd;
                 g.area = area;
             }
@@ -322,9 +404,8 @@ impl IPreviewHandler_Impl for PreviewHandler_Impl {
         PreviewHandler::catch(|| {
             if !prc.is_null() {
                 let area = unsafe { *prc };
-                if let Ok(mut g) = self.this.inner.lock() {
-                    g.area = area;
-                }
+                let mut g = self.this.lock_inner();
+                g.area = area;
             }
             self.this.ui(|inner| inner.update_bounds());
             Ok(())
@@ -368,7 +449,7 @@ impl IPreviewHandler_Impl for PreviewHandler_Impl {
 
     fn TranslateAccelerator(&self, pmsg: *const MSG) -> windows::core::Result<()> {
         PreviewHandler::catch(|| {
-            let frame = self.this.inner.lock().ok().and_then(|g| g.frame.clone());
+            let frame = self.this.lock_inner().frame.clone();
             if let Some(frame) = frame {
                 unsafe {
                     let hr = (Interface::vtable(&frame).TranslateAccelerator)(
@@ -418,10 +499,9 @@ impl IOleWindow_Impl for PreviewHandler_Impl {
 impl IObjectWithSite_Impl for PreviewHandler_Impl {
     fn SetSite(&self, punksite: Option<&IUnknown>) -> windows::core::Result<()> {
         PreviewHandler::catch(|| {
-            if let Ok(mut g) = self.this.inner.lock() {
-                g.site = punksite.cloned();
-                g.frame = punksite.and_then(|s| s.cast::<IPreviewHandlerFrame>().ok());
-            }
+            let mut g = self.this.lock_inner();
+            g.site = punksite.cloned();
+            g.frame = punksite.and_then(|s| s.cast::<IPreviewHandlerFrame>().ok());
             Ok(())
         })
     }
@@ -434,7 +514,7 @@ impl IObjectWithSite_Impl for PreviewHandler_Impl {
             unsafe {
                 *ppvsite = std::ptr::null_mut();
             }
-            let site = self.this.inner.lock().ok().and_then(|g| g.site.clone());
+            let site = self.this.lock_inner().site.clone();
             let Some(site) = site else {
                 return Err(E_FAIL.into());
             };
@@ -449,9 +529,7 @@ impl IPreviewHandlerVisuals_Impl for PreviewHandler_Impl {
         color: windows::Win32::Foundation::COLORREF,
     ) -> windows::core::Result<()> {
         PreviewHandler::catch(|| {
-            if let Ok(mut g) = self.this.inner.lock() {
-                g.background = color.0;
-            }
+            self.this.lock_inner().background = color.0;
             Ok(())
         })
     }
@@ -465,9 +543,7 @@ impl IPreviewHandlerVisuals_Impl for PreviewHandler_Impl {
         color: windows::Win32::Foundation::COLORREF,
     ) -> windows::core::Result<()> {
         PreviewHandler::catch(|| {
-            if let Ok(mut g) = self.this.inner.lock() {
-                g.text = color.0;
-            }
+            self.this.lock_inner().text = color.0;
             Ok(())
         })
     }

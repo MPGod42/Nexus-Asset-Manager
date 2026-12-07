@@ -39,17 +39,42 @@ export const VideoPreview: React.FC<{ asset: Asset; onUpdateMetadata?: (m: Parti
   const [isLoadingMedia, setIsLoadingMedia] = useState<boolean>(false);
   const [hasAttemptedTranscode, setHasAttemptedTranscode] = useState(false);
 
+  const isMountedRef = useRef(true);
+  const currentAssetPathRef = useRef(asset.path);
+  currentAssetPathRef.current = asset.path;
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      const v = videoRef.current;
+      if (v) {
+        try {
+          v.pause();
+          v.removeAttribute('src');
+          v.load();
+        } catch {
+          // ignore teardown errors
+        }
+      }
+    };
+  }, []);
+
   useEffect(() => {
     let isCancelled = false;
     setIsPlaying(false);
     currentTimeRef.current = 0;
+    setDuration(0);
+    setVideoMeta(null);
     if (sliderRef.current) sliderRef.current.value = '0';
     if (timeLabelRef.current) timeLabelRef.current.textContent = '0:00';
     setError(null);
     setHasAttemptedTranscode(false);
-    if (videoRef.current) {
-      videoRef.current.currentTime = 0;
-      videoRef.current.playbackRate = playbackRate;
+    const prevVideo = videoRef.current;
+    if (prevVideo) {
+      prevVideo.pause();
+      prevVideo.currentTime = 0;
+      prevVideo.playbackRate = playbackRate;
     }
 
     const loadMedia = async () => {
@@ -57,8 +82,16 @@ export const VideoPreview: React.FC<{ asset: Asset; onUpdateMetadata?: (m: Parti
       const directUrl = toAssetUrl(asset.path);
       const ext = asset.extension.toLowerCase().replace('.', '');
 
-      // Browser native playable container formats
-      const isNativeContainer = ext === 'mp4' || ext === 'webm' || ext === 'ogv' || ext === 'm4v';
+      // Browser-native playable containers (Edge/Chromium supports MP4, WebM,
+      // OGV, M4V, MOV, and MKV directly with HTTP Range streaming). Only fall
+      // back to FFmpeg if the browser actually rejects the codec in onError.
+      const isNativeContainer =
+        ext === 'mp4' ||
+        ext === 'webm' ||
+        ext === 'ogv' ||
+        ext === 'm4v' ||
+        ext === 'mov' ||
+        ext === 'mkv';
 
       if (isNativeContainer) {
         if (!isCancelled) {
@@ -94,6 +127,16 @@ export const VideoPreview: React.FC<{ asset: Asset; onUpdateMetadata?: (m: Parti
 
     return () => {
       isCancelled = true;
+      const v = videoRef.current;
+      if (v) {
+        try {
+          v.pause();
+          v.removeAttribute('src');
+          v.load();
+        } catch {
+          // ignore teardown errors
+        }
+      }
     };
   }, [asset.id, asset.path]);
 
@@ -241,13 +284,16 @@ export const VideoPreview: React.FC<{ asset: Asset; onUpdateMetadata?: (m: Parti
   };
 
   const handleVideoError = async () => {
+    if (!isMountedRef.current || !resolvedSrc) return;
+    const failedPath = asset.path;
     const api = getAssetAPI();
     if (!hasAttemptedTranscode && api?.getPlayableMediaUrl) {
       setHasAttemptedTranscode(true);
       setIsLoadingMedia(true);
       setError(null);
       try {
-        const transcodeUrl = await api.getPlayableMediaUrl(asset.path, true);
+        const transcodeUrl = await api.getPlayableMediaUrl(failedPath, true);
+        if (!isMountedRef.current || currentAssetPathRef.current !== failedPath) return;
         if (transcodeUrl && transcodeUrl !== resolvedSrc) {
           setResolvedSrc(transcodeUrl);
           setIsLoadingMedia(false);
@@ -256,8 +302,10 @@ export const VideoPreview: React.FC<{ asset: Asset; onUpdateMetadata?: (m: Parti
       } catch (err) {
         console.warn('Transcode fallback failed:', err);
       }
+      if (!isMountedRef.current || currentAssetPathRef.current !== failedPath) return;
       setIsLoadingMedia(false);
     }
+    if (!isMountedRef.current || currentAssetPathRef.current !== failedPath) return;
     setError('Cannot decode video stream or unsupported codec. You can launch it with your system video player.');
   };
 
@@ -276,6 +324,7 @@ export const VideoPreview: React.FC<{ asset: Asset; onUpdateMetadata?: (m: Parti
           <video
             ref={videoRef}
             src={resolvedSrc}
+            preload="metadata"
             loop={isLooping}
             className="preview-video-element"
             onLoadedMetadata={handleLoadedMetadata}

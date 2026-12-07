@@ -11,6 +11,17 @@ use crate::paths::{
     video_preview_dir, write_thumbnail_file,
 };
 
+/// Strict LRU cache ceilings for transcoded preview files in `%APPDATA%`.
+const MAX_VIDEO_PREVIEW_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_IMAGE_PREVIEW_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+/// Above this source size, fallback video re-encodes are capped to a lightweight
+/// 90-second 720p preview so multi-GB unsupported movies cannot freeze FFmpeg
+/// for minutes or dump gigabytes into the cache folder.
+const LARGE_VIDEO_REENCODE_THRESHOLD_BYTES: u64 = 150 * 1024 * 1024;
+/// Skip fast remux copy when the source file itself exceeds this size (avoid
+/// duplicating multi-GB movies on disk just for container remux).
+const MAX_REMUX_SOURCE_BYTES: u64 = 512 * 1024 * 1024;
+
 static FFMPEG_OK: OnceLock<bool> = OnceLock::new();
 
 pub fn ffmpeg_available() -> bool {
@@ -285,8 +296,10 @@ pub fn get_preview_image_url(data_dir: &Path, file_path: &Path) -> String {
         }
     }
     jobs::with_ffmpeg(|| {
+        prune_dir_lru(&preview_dir, MAX_IMAGE_PREVIEW_CACHE_BYTES);
         let input = file_path.to_string_lossy().to_string();
-        let output = cached.to_string_lossy().to_string();
+        let tmp = preview_dir.join(format!("{key}.tmp.webp"));
+        let output = tmp.to_string_lossy().to_string();
         let vf = "scale='min(2048,iw)':'min(2048,ih)':force_original_aspect_ratio=decrease";
         let ok = run_ffmpeg(&[
             "-y",
@@ -302,11 +315,15 @@ pub fn get_preview_image_url(data_dir: &Path, file_path: &Path) -> String {
             "90",
             &output,
         ]);
-        if ok && cached.exists() {
-            to_asset_url(&cached.to_string_lossy())
-        } else {
-            to_asset_url(&normalized)
+        if ok && std::fs::metadata(&tmp).map(|m| m.len() > 0).unwrap_or(false) {
+            let _ = std::fs::remove_file(&cached);
+            if std::fs::rename(&tmp, &cached).is_ok() {
+                prune_dir_lru(&preview_dir, MAX_IMAGE_PREVIEW_CACHE_BYTES);
+                return to_asset_url(&cached.to_string_lossy());
+            }
         }
+        let _ = std::fs::remove_file(&tmp);
+        to_asset_url(&normalized)
     })
 }
 
@@ -320,7 +337,10 @@ pub fn get_playable_url(data_dir: &Path, file_path: &Path, force_transcode: bool
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if !force_transcode && matches!(ext.as_str(), "mp4" | "webm" | "ogv" | "m4v") {
+    // Chromium/Edge plays mp4, webm, ogv, m4v, mov, and mkv (H.264/HEVC/VP9/AV1)
+    // directly with HTTP Range streaming. Only fall back to FFmpeg when forced
+    // after a decode error or for legacy containers (avi/wmv/flv).
+    if !force_transcode && matches!(ext.as_str(), "mp4" | "webm" | "ogv" | "m4v" | "mov" | "mkv") {
         return to_asset_url(&normalized);
     }
     if !ffmpeg_available() {
@@ -334,17 +354,30 @@ pub fn get_playable_url(data_dir: &Path, file_path: &Path, force_transcode: bool
         if force_transcode { "_tc" } else { "" }
     ));
     let cached = preview_dir.join(format!("{key}.mp4"));
-    if let (Ok(src), Ok(dst)) = (std::fs::metadata(file_path), std::fs::metadata(&cached)) {
-        if dst.len() > 0 && mtime(&dst) >= mtime(&src) {
+    let src_meta = std::fs::metadata(file_path).ok();
+    if let (Some(src), Ok(dst)) = (src_meta.as_ref(), std::fs::metadata(&cached)) {
+        if dst.len() > 0 && mtime(&dst) >= mtime(src) {
             return to_asset_url(&cached.to_string_lossy());
         }
     }
-    jobs::with_ffmpeg(|| transcode_playable(&normalized, &cached, force_transcode))
+    let src_len = src_meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    jobs::with_ffmpeg(|| {
+        prune_dir_lru(&preview_dir, MAX_VIDEO_PREVIEW_CACHE_BYTES);
+        let url = transcode_playable(&normalized, &cached, force_transcode, src_len);
+        prune_dir_lru(&preview_dir, MAX_VIDEO_PREVIEW_CACHE_BYTES);
+        url
+    })
 }
 
-fn transcode_playable(normalized: &str, cached: &Path, force_transcode: bool) -> String {
-    let out = cached.to_string_lossy().to_string();
-    if !force_transcode {
+fn transcode_playable(
+    normalized: &str,
+    cached: &Path,
+    force_transcode: bool,
+    src_len: u64,
+) -> String {
+    let tmp = cached.with_extension("tmp.mp4");
+    let out = tmp.to_string_lossy().to_string();
+    if !force_transcode && src_len <= MAX_REMUX_SOURCE_BYTES {
         let ok = run_ffmpeg(&[
             "-y",
             "-i",
@@ -366,39 +399,114 @@ fn transcode_playable(normalized: &str, cached: &Path, force_transcode: bool) ->
             "+faststart",
             &out,
         ]);
-        if ok && cached.exists() {
-            return to_asset_url(&out);
+        if ok && std::fs::metadata(&tmp).map(|m| m.len() > 0).unwrap_or(false) {
+            let _ = std::fs::remove_file(cached);
+            if std::fs::rename(&tmp, cached).is_ok() {
+                return to_asset_url(&cached.to_string_lossy());
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    let ok = if src_len > LARGE_VIDEO_REENCODE_THRESHOLD_BYTES {
+        // Cap large unsupported movies to a fast 90s 720p preview clip so we
+        // never lock FFmpeg for 20 minutes or write multi-GB temp files.
+        run_ffmpeg(&[
+            "-y",
+            "-t",
+            "90",
+            "-i",
+            normalized,
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-vf",
+            "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "25",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-b:a",
+            "128k",
+            "-sn",
+            "-movflags",
+            "+faststart",
+            &out,
+        ])
+    } else {
+        run_ffmpeg(&[
+            "-y",
+            "-i",
+            normalized,
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "23",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-b:a",
+            "128k",
+            "-sn",
+            "-movflags",
+            "+faststart",
+            &out,
+        ])
+    };
+    if ok && std::fs::metadata(&tmp).map(|m| m.len() > 0).unwrap_or(false) {
+        let _ = std::fs::remove_file(cached);
+        if std::fs::rename(&tmp, cached).is_ok() {
+            return to_asset_url(&cached.to_string_lossy());
         }
     }
-    let ok = run_ffmpeg(&[
-        "-y",
-        "-i",
-        normalized,
-        "-map",
-        "0:v:0",
-        "-map",
-        "0:a:0?",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-crf",
-        "23",
-        "-c:a",
-        "aac",
-        "-ac",
-        "2",
-        "-b:a",
-        "128k",
-        "-sn",
-        "-movflags",
-        "+faststart",
-        &out,
-    ]);
-    if ok && cached.exists() {
-        to_asset_url(&out)
-    } else {
-        to_asset_url(normalized)
+    let _ = std::fs::remove_file(&tmp);
+    to_asset_url(normalized)
+}
+
+fn prune_dir_lru(dir: &Path, max_bytes: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::path::PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total: u64 = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let len = meta.len();
+        let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        total = total.saturating_add(len);
+        files.push((path, len, modified));
+    }
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(_, _, modified)| *modified);
+    for (path, len, _) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
     }
 }
 

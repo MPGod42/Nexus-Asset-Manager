@@ -8,8 +8,8 @@ use crate::paths::asset_url_to_path;
 /// WebView2's `SHCreateMemStream` takes a `u32` size and panics on overflow.
 const MAX_WEBVIEW_BODY: u64 = (u32::MAX as u64) - 1;
 /// Range responses are capped so a `bytes=0-` on a multi-GB video cannot
-/// allocate the whole file on the UI thread.
-const MAX_RANGE_BODY: u64 = 16 * 1024 * 1024;
+/// allocate huge buffers or stall seeks. 4 MiB keeps seeking snappy.
+const MAX_RANGE_BODY: u64 = 4 * 1024 * 1024;
 /// Full GET without Range — models/images that fit in memory, still below u32.
 const MAX_FULL_GET_BODY: u64 = 512 * 1024 * 1024;
 
@@ -135,12 +135,41 @@ fn serve_range(
     file_size: u64,
     range: &str,
 ) -> Response<Vec<u8>> {
-    let spec = range.trim().strip_prefix("bytes=").unwrap_or(range);
+    let spec = range
+        .trim()
+        .strip_prefix("bytes=")
+        .unwrap_or(range)
+        .split(',')
+        .next()
+        .unwrap_or("")
+        .trim();
     let mut parts = spec.splitn(2, '-');
-    let start: u64 = parts.next().unwrap_or("0").parse().unwrap_or(0);
-    let requested_end: u64 = match parts.next() {
-        Some(s) if !s.is_empty() => s.parse().unwrap_or(file_size.saturating_sub(1)),
-        _ => file_size.saturating_sub(1),
+    let start_str = parts.next().unwrap_or("").trim();
+    let end_str = parts.next().unwrap_or("").trim();
+
+    let (start, requested_end) = if start_str.is_empty() {
+        // Suffix range `bytes=-N`: last N bytes (used by MP4/MOV players to read
+        // trailing `moov` atoms without buffering the whole file).
+        let suffix: u64 = end_str.parse().unwrap_or(0);
+        if suffix == 0 {
+            return with_cors(
+                Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{file_size}"))
+                    .header(header::ACCEPT_RANGES, "bytes"),
+                Vec::new(),
+            );
+        }
+        let s = file_size.saturating_sub(suffix);
+        (s, file_size.saturating_sub(1))
+    } else {
+        let s: u64 = start_str.parse().unwrap_or(0);
+        let e: u64 = if !end_str.is_empty() {
+            end_str.parse().unwrap_or(file_size.saturating_sub(1))
+        } else {
+            file_size.saturating_sub(1)
+        };
+        (s, e)
     };
 
     let Some((start, end)) = clamp_byte_range(file_size, start, requested_end) else {

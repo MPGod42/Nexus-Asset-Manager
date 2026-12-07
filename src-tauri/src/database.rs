@@ -161,14 +161,8 @@ impl AssetDatabase {
 
     fn log(&self, msg: &str) {
         let line = format!("{} {msg}\n", chrono_like());
-        let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.app_data_path.join("debug.log"))
-            .and_then(|mut f| {
-                use std::io::Write;
-                f.write_all(line.as_bytes())
-            });
+        let path = self.app_data_path.join("debug.log");
+        append_bounded_log(&path, &line);
         println!("[DB] {msg}");
     }
 
@@ -320,10 +314,10 @@ impl AssetDatabase {
             conn.execute_batch(
                 r"
                 DELETE FROM assets WHERE rowid NOT IN (
-                  SELECT MIN(rowid) FROM assets GROUP BY LOWER(REPLACE(path, '\\', '/'))
+                  SELECT MIN(rowid) FROM assets GROUP BY LOWER(REPLACE(path, CHAR(92), '/'))
                 );
                 DELETE FROM folders WHERE rowid NOT IN (
-                  SELECT MIN(rowid) FROM folders GROUP BY LOWER(REPLACE(path, '\\', '/'))
+                  SELECT MIN(rowid) FROM folders GROUP BY LOWER(REPLACE(path, CHAR(92), '/'))
                 );
                 ",
             )
@@ -354,7 +348,7 @@ impl AssetDatabase {
         self.conn
             .query_row(
                 r"SELECT * FROM folders
-                  WHERE LOWER(REPLACE(path, '\\', '/')) = LOWER(REPLACE(?1, '\\', '/'))
+                  WHERE TRIM(LOWER(REPLACE(path, CHAR(92), '/')), '/') = ?1
                      OR path = ?2 OR id = ?2",
                 params![norm, folder_path],
                 row_to_folder,
@@ -406,7 +400,7 @@ impl AssetDatabase {
         let norm = normalize_asset_path(folder_path);
         let _ = self.conn.execute(
             r"UPDATE folders SET status = ?1
-              WHERE LOWER(REPLACE(path, '\\', '/')) = ?2 OR path = ?3 OR id = ?3",
+              WHERE TRIM(LOWER(REPLACE(path, CHAR(92), '/')), '/') = ?2 OR path = ?3 OR id = ?3",
             params![status, norm, folder_path],
         );
     }
@@ -423,7 +417,7 @@ impl AssetDatabase {
         let progress = progress.clamp(0.0, 100.0);
         let _ = self.conn.execute(
             r"UPDATE folders SET scan_progress = ?1, scanned_dirs = ?2, total_dirs = ?3, status = ?4
-              WHERE LOWER(REPLACE(path, '\\', '/')) = ?5 OR path = ?6 OR id = ?6",
+              WHERE TRIM(LOWER(REPLACE(path, CHAR(92), '/')), '/') = ?5 OR path = ?6 OR id = ?6",
             params![
                 progress,
                 scanned_dirs,
@@ -436,34 +430,21 @@ impl AssetDatabase {
     }
 
     pub fn save_mounted_folders(&mut self, folders: &[LibraryFolderRecord]) {
-        // Upsert only. Unmount must go through `remove_folder` so asset rows, scan
-        // records, and thumbnails are cleaned in chunks without blocking the UI.
+        // Upsert only. For already-mounted folders, SyncEngine owns live scan
+        // status/progress/counts — do NOT overwrite them with stale UI snapshots
+        // (which previously clobbered finished 'idle' folders back to 'scanning').
         let existing = self.get_mounted_folders();
         let _ = self.tx(|conn| {
             for f in folders {
                 let norm = normalize_asset_path(&f.path);
                 let existing_match = existing.iter().find(|e| normalize_asset_path(&e.path) == norm);
-                let effective_id = existing_match.map(|e| e.id.clone()).unwrap_or_else(|| f.id.clone());
-                let asset_count = if f.asset_count > 0 {
-                    f.asset_count
-                } else if f.status == "scanning" {
-                    0
-                } else {
-                    existing_match.map(|e| e.asset_count).unwrap_or(0)
-                };
-                let size_bytes = if f.size_bytes > 0 {
-                    f.size_bytes
-                } else if f.status == "scanning" {
-                    0
-                } else {
-                    existing_match.map(|e| e.size_bytes).unwrap_or(0)
-                };
-                let last_scanned = f.last_scanned.or(existing_match.and_then(|e| e.last_scanned)).unwrap_or(0);
-                let status = if f.status != "idle" {
-                    f.status.clone()
-                } else {
-                    existing_match.map(|e| e.status.clone()).unwrap_or_else(|| "idle".into())
-                };
+                if let Some(ex) = existing_match {
+                    conn.execute(
+                        r"UPDATE folders SET name = ?1, watch = ?2 WHERE id = ?3",
+                        params![f.name, if f.watch { 1 } else { 0 }, ex.id],
+                    )?;
+                    continue;
+                }
                 conn.execute(
                     r"INSERT INTO folders (
                         id, path, name, asset_count, size_bytes, watch, last_scanned, last_known_mtime,
@@ -471,54 +452,22 @@ impl AssetDatabase {
                       ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
                       ON CONFLICT(path) DO UPDATE SET
                         name = excluded.name,
-                        asset_count = excluded.asset_count,
-                        size_bytes = excluded.size_bytes,
-                        watch = excluded.watch,
-                        last_scanned = excluded.last_scanned,
-                        last_known_mtime = excluded.last_known_mtime,
-                        status = excluded.status,
-                        usn_journal_id = excluded.usn_journal_id,
-                        last_known_usn = excluded.last_known_usn,
-                        scan_progress = excluded.scan_progress,
-                        total_dirs = excluded.total_dirs,
-                        scanned_dirs = excluded.scanned_dirs",
+                        watch = excluded.watch",
                     params![
-                        effective_id,
+                        f.id,
                         f.path,
                         f.name,
-                        asset_count,
-                        size_bytes,
+                        f.asset_count,
+                        f.size_bytes,
                         if f.watch { 1 } else { 0 },
-                        last_scanned,
-                        f.last_known_mtime
-                            .or(existing_match.and_then(|e| e.last_known_mtime))
-                            .unwrap_or(0),
-                        status,
-                        if f.usn_journal_id.is_empty() {
-                            existing_match.map(|e| e.usn_journal_id.clone()).unwrap_or_default()
-                        } else {
-                            f.usn_journal_id.clone()
-                        },
-                        if f.last_known_usn.is_empty() {
-                            existing_match.map(|e| e.last_known_usn.clone()).unwrap_or_default()
-                        } else {
-                            f.last_known_usn.clone()
-                        },
-                        if f.scan_progress > 0.0 {
-                            f.scan_progress
-                        } else {
-                            existing_match.map(|e| e.scan_progress).unwrap_or(0.0)
-                        },
-                        if f.total_dirs > 0 {
-                            f.total_dirs
-                        } else {
-                            existing_match.map(|e| e.total_dirs).unwrap_or(0)
-                        },
-                        if f.scanned_dirs > 0 {
-                            f.scanned_dirs
-                        } else {
-                            existing_match.map(|e| e.scanned_dirs).unwrap_or(0)
-                        },
+                        f.last_scanned.unwrap_or(0),
+                        f.last_known_mtime.unwrap_or(0),
+                        f.status,
+                        f.usn_journal_id,
+                        f.last_known_usn,
+                        f.scan_progress,
+                        f.total_dirs,
+                        f.scanned_dirs,
                     ],
                 )?;
             }
@@ -558,19 +507,27 @@ impl AssetDatabase {
 
     pub fn clear_stale_scanned_directories_for_folder(&mut self, folder_path: &str) {
         let norm = normalize_asset_path(folder_path);
+        let like = prefix_like(&norm);
+        let win = win_prefix(&norm);
+        let win_like = win_prefix_like(&norm);
+        let root_n = sql_norm_path("folder_root");
         let _ = self.tx(|conn| {
             conn.execute(
-                r"DELETE FROM scanned_directories
-                  WHERE folder_root = ?1
-                    AND status IN ('scanning', 'interrupted', 'pending')
-                    AND (item_count = 0 OR item_count IS NULL)",
-                params![norm],
+                &format!(
+                    r"DELETE FROM scanned_directories
+                      WHERE ({root_n} = ?1 OR {root_n} LIKE ?2 OR folder_root = ?3 OR folder_root LIKE ?4)
+                        AND status IN ('scanning', 'interrupted', 'pending')
+                        AND (item_count = 0 OR item_count IS NULL)"
+                ),
+                params![norm, like, win, win_like],
             )?;
             conn.execute(
-                r"DELETE FROM sync_queue
-                  WHERE folder_root = ?1
-                    AND status IN ('queued', 'processing', 'pending')",
-                params![norm],
+                &format!(
+                    r"DELETE FROM sync_queue
+                      WHERE ({root_n} = ?1 OR {root_n} LIKE ?2 OR folder_root = ?3 OR folder_root LIKE ?4)
+                        AND status IN ('queued', 'processing', 'pending')"
+                ),
+                params![norm, like, win, win_like],
             )?;
             Ok(())
         });
@@ -796,8 +753,18 @@ impl AssetDatabase {
                 "UPDATE scanned_directories SET status = 'interrupted' WHERE status IN ('scanning', 'pending')",
                 [],
             )?;
-            conn.execute("UPDATE folders SET status = 'interrupted' WHERE status = 'scanning'", [])?;
-            conn.execute("UPDATE sync_queue SET status = 'queued' WHERE status = 'processing'", [])?;
+            conn.execute(
+                "UPDATE folders SET status = 'interrupted' WHERE status = 'scanning'",
+                [],
+            )?;
+            // Drop any leftover in-flight or queued rows from the previous process:
+            // startup reconciliation re-discovers interrupted/delta directories
+            // cleanly without duplicating tasks or leaving stale rows stuck in
+            // 'processing'.
+            conn.execute(
+                "DELETE FROM sync_queue WHERE status IN ('queued', 'processing', 'pending')",
+                [],
+            )?;
             Ok(())
         });
     }
@@ -980,12 +947,26 @@ impl AssetDatabase {
     }
 
     pub fn count_pending_queue_tasks_for_folder(&self, folder_root: &str) -> i64 {
+        let norm = normalize_asset_path(folder_root);
+        let root_n = sql_norm_path("folder_root");
+        let sql = format!(
+            "SELECT COUNT(*) FROM sync_queue WHERE (TRIM({root_n}, '/') = ?1 OR folder_root = ?2) AND status IN ('queued', 'processing')"
+        );
         self.conn
-            .query_row(
-                "SELECT COUNT(*) FROM sync_queue WHERE folder_root = ?1 AND status IN ('queued', 'processing')",
-                params![folder_root],
-                |r| r.get(0),
-            )
+            .query_row(&sql, params![norm, folder_root], |r| r.get(0))
+            .unwrap_or(0)
+    }
+
+    pub fn count_assets_for_folder(&self, folder_path: &str) -> i64 {
+        let norm = normalize_asset_path(folder_path);
+        let like = prefix_like(&norm);
+        let dir_n = sql_norm_path("dir_path");
+        let path_n = sql_norm_path("path");
+        let sql = format!(
+            "SELECT COUNT(*) FROM assets WHERE TRIM({dir_n}, '/') = ?1 OR {dir_n} LIKE ?2 OR {path_n} LIKE ?2"
+        );
+        self.conn
+            .query_row(&sql, params![norm, like], |r| r.get(0))
             .unwrap_or(0)
     }
 
@@ -1209,7 +1190,7 @@ impl AssetDatabase {
 
             let mut stmt = conn.prepare(
                 r"SELECT * FROM assets
-                  WHERE LOWER(REPLACE(dir_path, '\\', '/')) = LOWER(REPLACE(?1, '\\', '/'))
+                  WHERE TRIM(LOWER(REPLACE(dir_path, CHAR(92), '/')), '/') = ?1
                      OR dir_path = ?2 OR dir_path = ?3",
             )?;
             let existing_rows: Vec<AssetRecord> = stmt
@@ -1377,12 +1358,17 @@ impl AssetDatabase {
     ) -> (i64, i64) {
         let norm = normalize_asset_path(folder_path);
         let like = format!("{norm}/%");
-        let stats = self.conn.query_row(
+        let dir_n = sql_norm_path("dir_path");
+        let path_n = sql_norm_path("path");
+        let stats_sql = format!(
             r"SELECT COUNT(*) as count, COALESCE(SUM(size), 0) as total_size
               FROM assets
-              WHERE LOWER(REPLACE(dir_path, '\\', '/')) = ?1
-                 OR LOWER(REPLACE(dir_path, '\\', '/')) LIKE ?2
-                 OR LOWER(REPLACE(path, '\\', '/')) LIKE ?2",
+              WHERE TRIM({dir_n}, '/') = ?1
+                 OR {dir_n} LIKE ?2
+                 OR {path_n} LIKE ?2"
+        );
+        let stats = self.conn.query_row(
+            &stats_sql,
             params![norm, like],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
         );
@@ -1394,8 +1380,8 @@ impl AssetDatabase {
                 usn_journal_id = CASE WHEN ?5 != '' THEN ?5 ELSE usn_journal_id END,
                 last_known_usn = CASE WHEN ?6 != '' THEN ?6 ELSE last_known_usn END,
                 scan_progress = 100, scanned_dirs = total_dirs
-              WHERE LOWER(REPLACE(path, '\\', '/')) = LOWER(REPLACE(?7, '\\', '/')) OR path = ?7 OR id = ?7",
-            params![count, size, now, folder_mtime, usn_journal_id, last_known_usn, folder_path],
+              WHERE TRIM(LOWER(REPLACE(path, CHAR(92), '/')), '/') = ?7 OR path = ?8 OR id = ?8",
+            params![count, size, now, folder_mtime, usn_journal_id, last_known_usn, norm, folder_path],
         );
         (count, size)
     }
@@ -1746,7 +1732,159 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+const MAX_DEBUG_LOG_BYTES: u64 = 256 * 1024;
+
+pub(crate) fn append_bounded_log(path: &Path, line: &str) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len().saturating_add(line.len() as u64) > MAX_DEBUG_LOG_BYTES {
+            let backup = path.with_extension("1.log");
+            let _ = std::fs::remove_file(&backup);
+            if std::fs::rename(path, &backup).is_err() {
+                if let Ok(file) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(path)
+                {
+                    let _ = file.set_len(0);
+                }
+            }
+        }
+    }
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(line.as_bytes())
+        });
+}
+
 fn chrono_like() -> String {
     let ms = now_ms();
     format!("{ms}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db(label: &str) -> (AssetDatabase, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "nexus-db-test-{label}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = AssetDatabase::open(&dir).expect("open temp db");
+        (db, dir)
+    }
+
+    fn sample_folder(path: &str, status: &str) -> LibraryFolderRecord {
+        LibraryFolderRecord {
+            id: format!("folder-{}", now_ms()),
+            path: path.to_string(),
+            name: "Assets".to_string(),
+            asset_count: 0,
+            size_bytes: 0,
+            watch: true,
+            last_scanned: None,
+            last_known_mtime: None,
+            status: status.to_string(),
+            usn_journal_id: String::new(),
+            last_known_usn: String::new(),
+            scan_progress: 0.0,
+            total_dirs: 0,
+            scanned_dirs: 0,
+        }
+    }
+
+    #[test]
+    fn windows_paths_match_queue_and_folder_updates() {
+        let (mut db, dir) = temp_db("winpaths");
+        let win_path = r"C:\Users\Tester\Assets";
+        let slash_path = "c:/users/tester/assets/";
+
+        db.upsert_folder(&sample_folder(win_path, "scanning"));
+        db.enqueue_batch_sync_tasks(&[
+            (
+                win_path.to_string(),
+                r"C:\Users\Tester\Assets\SubA".to_string(),
+                "directory_scan".to_string(),
+                3,
+            ),
+            (
+                win_path.to_string(),
+                r"C:\Users\Tester\Assets\SubB".to_string(),
+                "directory_scan".to_string(),
+                3,
+            ),
+        ]);
+
+        assert_eq!(db.count_pending_queue_tasks_for_folder(win_path), 2);
+        assert_eq!(db.count_pending_queue_tasks_for_folder(slash_path), 2);
+
+        db.update_folder_progress(slash_path, 50.0, 1, 2, "scanning");
+        let fetched = db.get_folder_by_path(slash_path).expect("folder found");
+        assert_eq!(fetched.scan_progress, 50.0);
+        assert_eq!(fetched.scanned_dirs, 1);
+        assert_eq!(fetched.total_dirs, 2);
+
+        db.clear_stale_scanned_directories_for_folder(win_path);
+        assert_eq!(db.count_pending_queue_tasks_for_folder(win_path), 0);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_mounted_folders_does_not_clobber_completed_scan() {
+        let (mut db, dir) = temp_db("noclopper");
+        let win_path = r"C:\Users\Tester\Finished";
+
+        let mut folder = sample_folder(win_path, "scanning");
+        db.upsert_folder(&folder);
+        db.update_folder_progress(win_path, 100.0, 12, 12, "idle");
+        db.update_folder_usn_and_stats(win_path, "j1", "u1", now_ms());
+
+        // Simulate a stale frontend `saveMountedFolders` arriving AFTER scan finished.
+        folder.status = "scanning".to_string();
+        folder.scan_progress = 0.0;
+        folder.total_dirs = 0;
+        folder.scanned_dirs = 0;
+        db.save_mounted_folders(&[folder]);
+
+        let fetched = db.get_folder_by_path(win_path).expect("folder found");
+        assert_eq!(fetched.status, "idle");
+        assert_eq!(fetched.scan_progress, 100.0);
+        assert_eq!(fetched.total_dirs, 12);
+        assert_eq!(fetched.scanned_dirs, 12);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restart_recovery_clears_inflight_queue_tasks() {
+        let (mut db, dir) = temp_db("restart");
+        let win_path = r"C:\Users\Tester\Interrupted";
+        db.upsert_folder(&sample_folder(win_path, "scanning"));
+        db.enqueue_batch_sync_tasks(&[(
+            win_path.to_string(),
+            r"C:\Users\Tester\Interrupted\Dir1".to_string(),
+            "directory_scan".to_string(),
+            3,
+        )]);
+        let task = db.get_next_queue_task().expect("task exists");
+        db.update_queue_task_status(&task.id, "processing", None);
+
+        db.mark_unfinished_scans_as_interrupted();
+
+        let folder = db.get_folder_by_path(win_path).expect("folder found");
+        assert_eq!(folder.status, "interrupted");
+        assert_eq!(db.count_pending_queue_tasks_for_folder(win_path), 0);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

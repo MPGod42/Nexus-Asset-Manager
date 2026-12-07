@@ -27,6 +27,7 @@ pub struct SyncEngine {
     sync_paused: AtomicBool,
     destroyed: Arc<AtomicBool>,
     processing: Arc<AtomicBool>,
+    startup_reconciled: AtomicBool,
     watcher: FolderWatcher,
     watch_rx: Mutex<Option<std::sync::mpsc::Receiver<WatchEvent>>>,
     cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
@@ -37,6 +38,11 @@ pub struct SyncEngine {
 
 impl SyncEngine {
     pub fn new(data_dir: PathBuf, db: Arc<Mutex<AssetDatabase>>) -> Arc<Self> {
+        // Mark any scans/tasks left over from a previous crash/exit before any
+        // UI call (`library_get_initial_state`) reads folder statuses from DB.
+        if let Ok(mut d) = db.lock() {
+            d.mark_unfinished_scans_as_interrupted();
+        }
         let paused = db
             .lock()
             .ok()
@@ -56,6 +62,7 @@ impl SyncEngine {
             sync_paused: AtomicBool::new(paused),
             destroyed: Arc::new(AtomicBool::new(false)),
             processing: Arc::new(AtomicBool::new(false)),
+            startup_reconciled: AtomicBool::new(false),
             watcher,
             watch_rx: Mutex::new(Some(rx)),
             cancel_flags: Arc::new(Mutex::new(HashMap::new())),
@@ -97,20 +104,35 @@ impl SyncEngine {
         }
     }
 
+    /// Ensure startup reconciliation runs once — triggered from
+    /// `library_get_initial_state` after React has mounted its event listeners,
+    /// eliminating the boot race where `scan:complete` fired before the UI was
+    /// listening and left folders permanently stuck at a partial percentage.
+    pub fn ensure_startup_reconciliation(self: &Arc<Self>) {
+        if self.startup_reconciled.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.start_startup_reconciliation();
+    }
+
+    /// Reconcile any folder row that claims `status == 'scanning'` even though
+    /// neither discovery nor any queued task is currently active for it.
+    pub fn heal_stale_scanning_folders(&self) {
+        let app = self.app.lock().unwrap().clone();
+        reconcile_stuck_scanning_folders(&self.db, &app, &self.active_discovery);
+    }
+
     pub fn start_startup_reconciliation(self: &Arc<Self>) {
         let engine = Arc::clone(self);
         thread::spawn(move || {
             crate::jobs::lower_current_thread_priority();
             engine.log("startup reconciliation begin");
-            if let Ok(mut db) = engine.db.lock() {
-                db.mark_unfinished_scans_as_interrupted();
-            }
+            let folders = engine.db.lock().unwrap().get_mounted_folders();
             if engine.sync_paused.load(Ordering::Relaxed) {
                 engine.log("startup skipped: sync paused");
                 engine.purge_orphaned_index();
                 return;
             }
-            let folders = engine.db.lock().unwrap().get_mounted_folders();
             engine.log(&format!("startup folders={}", folders.len()));
             for folder in &folders {
                 if folder.watch {
@@ -249,6 +271,8 @@ impl SyncEngine {
                     total_dirs: 0,
                     scanned_dirs: 0,
                 });
+            } else if force_full_scan {
+                db.update_folder_progress(folder_path, 0.0, 0, 0, "scanning");
             } else {
                 db.update_folder_status(folder_path, "scanning");
             }
@@ -373,12 +397,12 @@ impl SyncEngine {
                     let folder = db.lock().unwrap().get_folder_by_path(&folder_path);
                     let existing_total = folder.as_ref().map(|f| f.total_dirs).unwrap_or(0);
                     let new_total = existing_total.max(total as i64);
-                    let scanned = folder.as_ref().map(|f| f.scanned_dirs).unwrap_or(0);
-                    let progress = if new_total > 0 {
-                        ((scanned as f64 / new_total as f64) * 100.0).round()
-                    } else {
-                        0.0
-                    };
+                    let pending = db
+                        .lock()
+                        .unwrap()
+                        .count_pending_queue_tasks_for_folder(&folder_path);
+                    let scanned = (new_total - pending).clamp(0, new_total);
+                    let progress = compute_in_progress_pct(scanned, new_total);
                     db.lock().unwrap().update_folder_progress(
                         &folder_path,
                         progress,
@@ -387,17 +411,14 @@ impl SyncEngine {
                         "scanning",
                     );
                     if should_emit_progress(&last_progress, false) {
-                        let pending = db
-                            .lock()
-                            .unwrap()
-                            .count_pending_queue_tasks_for_folder(&folder_path);
+                        let asset_count = db.lock().unwrap().count_assets_for_folder(&folder_path);
                         emit_app(
                             &app,
                             "indexing:progress",
                             serde_json::json!({
                                 "isIndexing": true,
                                 "folderPath": folder_path,
-                                "totalFound": folder.as_ref().map(|f| f.asset_count).unwrap_or(0),
+                                "totalFound": asset_count,
                                 "processed": scanned,
                                 "totalDirs": new_total,
                                 "scannedDirs": scanned,
@@ -460,7 +481,6 @@ impl SyncEngine {
                     active_set.lock().unwrap().remove(&norm);
                     return;
                 }
-                active_set.lock().unwrap().remove(&norm);
                 host_log(
                     &data_dir,
                     &format!(
@@ -490,6 +510,8 @@ impl SyncEngine {
                             }
                         }
                     }
+                    // Enqueue remaining changed dirs BEFORE removing `norm` from
+                    // `active_set` so the queue processor cannot finalize early.
                     if !res.changed_dirs.is_empty() {
                         let mut tasks = Vec::new();
                         {
@@ -505,27 +527,17 @@ impl SyncEngine {
                             }
                             d.enqueue_batch_sync_tasks(&tasks);
                         }
-                        kick();
                     }
-                    let pending = db
-                        .lock()
-                        .unwrap()
-                        .count_pending_queue_tasks_for_folder(&folder_path);
-                    let scanned = (res.total_dirs as i64 - pending).max(0);
-                    let progress = if res.total_dirs > 0 {
-                        ((scanned as f64 / res.total_dirs as f64) * 100.0).round()
-                    } else {
-                        100.0
-                    };
-                    let status = if pending == 0 { "idle" } else { "scanning" };
-                    db.lock().unwrap().update_folder_progress(
-                        &folder_path,
-                        progress,
-                        scanned,
-                        res.total_dirs as i64,
-                        status,
-                    );
-                    if pending == 0 {
+                    // Atomically remove from `active_set` and inspect `pending`
+                    // under the `active_set` lock so discovery and the queue
+                    // processor can never race on finalization.
+                    let (pending, total_dirs_i64, scanned, jid, nid) = {
+                        let mut active = active_set.lock().unwrap();
+                        active.remove(&norm);
+                        let mut d = db.lock().unwrap();
+                        let pending = d.count_pending_queue_tasks_for_folder(&folder_path);
+                        let total_dirs_i64 = (res.total_dirs as i64).max(pending);
+                        let scanned = (total_dirs_i64 - pending).clamp(0, total_dirs_i64);
                         let jid = if res.usn_journal_id.is_empty() {
                             usn_id
                         } else {
@@ -536,6 +548,27 @@ impl SyncEngine {
                         } else {
                             res.next_usn
                         };
+                        if pending == 0 {
+                            d.update_folder_progress(
+                                &folder_path,
+                                100.0,
+                                total_dirs_i64,
+                                total_dirs_i64,
+                                "idle",
+                            );
+                        } else {
+                            let progress = compute_in_progress_pct(scanned, total_dirs_i64);
+                            d.update_folder_progress(
+                                &folder_path,
+                                progress,
+                                scanned,
+                                total_dirs_i64,
+                                "scanning",
+                            );
+                        }
+                        (pending, total_dirs_i64, scanned, jid, nid)
+                    };
+                    if pending == 0 {
                         let (count, _) = db.lock().unwrap().update_folder_usn_and_stats(
                             &folder_path,
                             &jid,
@@ -544,15 +577,49 @@ impl SyncEngine {
                         );
                         emit_app(
                             &app,
+                            "indexing:progress",
+                            serde_json::json!({
+                                "isIndexing": false,
+                                "folderPath": folder_path,
+                                "totalFound": count,
+                                "processed": total_dirs_i64,
+                                "totalDirs": total_dirs_i64,
+                                "scannedDirs": total_dirs_i64,
+                                "discoveredDirs": total_dirs_i64,
+                                "phase": "idle",
+                                "queueRemaining": 0
+                            }),
+                        );
+                        emit_app(
+                            &app,
                             "scan:complete",
                             serde_json::json!({
                                 "folderPath": folder_path,
                                 "totalFound": count,
-                                "checkedDirs": res.total_dirs,
+                                "checkedDirs": total_dirs_i64,
                                 "changedDirs": 0
                             }),
                         );
+                    } else {
+                        let asset_count = db.lock().unwrap().count_assets_for_folder(&folder_path);
+                        emit_app(
+                            &app,
+                            "indexing:progress",
+                            serde_json::json!({
+                                "isIndexing": true,
+                                "folderPath": folder_path,
+                                "totalFound": asset_count,
+                                "processed": scanned,
+                                "totalDirs": total_dirs_i64,
+                                "scannedDirs": scanned,
+                                "discoveredDirs": total_dirs_i64,
+                                "phase": "scanning",
+                                "queueRemaining": pending
+                            }),
+                        );
                     }
+                } else {
+                    active_set.lock().unwrap().remove(&norm);
                 }
                 kick();
             }
@@ -562,25 +629,12 @@ impl SyncEngine {
     }
 
     pub fn resume_folder_scan(&self, folder_path: &str) {
-        let interrupted = self
-            .db
-            .lock()
-            .unwrap()
-            .get_interrupted_or_pending_directories(folder_path);
-        if interrupted.is_empty() {
-            self.enqueue_folder_discovery(folder_path, false, "", "");
-            return;
-        }
-        let tasks: Vec<(String, String, String, i64)> = interrupted
-            .into_iter()
-            .map(|d| (folder_path.to_string(), d.path, "resume".to_string(), 5i64))
-            .collect();
-        self.db.lock().unwrap().enqueue_batch_sync_tasks(&tasks);
-        self.db
-            .lock()
-            .unwrap()
-            .update_folder_status(folder_path, "scanning");
-        self.kick_queue();
+        // Always resume via incremental discovery (`force_full_scan = false`):
+        // already-completed unchanged directories are skipped immediately via
+        // `known_dirs`, while interrupted/pending/undiscovered directories are
+        // cleanly discovered and queued without duplicating `sync_queue` rows.
+        self.db.lock().unwrap().clear_queue_for_folder(folder_path);
+        self.enqueue_folder_discovery(folder_path, false, "", "");
     }
 
     pub fn cancel_scan(&self, folder_path: Option<&str>) {
@@ -796,6 +850,7 @@ fn kick_queue_inner(
                     thread::sleep(Duration::from_millis(50));
                     continue;
                 }
+                reconcile_stuck_scanning_folders(&db, &app, &active_discovery);
                 processing.store(false, Ordering::SeqCst);
                 if db.lock().unwrap().get_next_queue_task().is_some()
                     && !processing.swap(true, Ordering::SeqCst)
@@ -820,7 +875,21 @@ fn kick_queue_inner(
                 .entry(normalize_asset_path(&task.folder_root))
                 .or_insert_with(|| Arc::new(AtomicBool::new(false)))
                 .clone();
-            let (items, dir_mtime) = scan_single_directory(&task.dir_path, &cancel);
+            let scan_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                scan_single_directory(&task.dir_path, &cancel)
+            }));
+            let (items, dir_mtime) = match scan_outcome {
+                Ok(v) => v,
+                Err(_) => {
+                    host_log(&data_dir, &format!("scan panic for {}", task.dir_path));
+                    db.lock().unwrap().update_queue_task_status(
+                        &task.id,
+                        "failed",
+                        Some("directory scan panicked"),
+                    );
+                    continue;
+                }
+            };
             if cancel.load(Ordering::Relaxed) {
                 db.lock()
                     .unwrap()
@@ -869,48 +938,38 @@ fn kick_queue_inner(
                 .unwrap()
                 .update_queue_task_status(&task.id, "completed", None);
 
-            let pending = db
-                .lock()
-                .unwrap()
-                .count_pending_queue_tasks_for_folder(&task.folder_root);
-            let folder = db.lock().unwrap().get_folder_by_path(&task.folder_root);
-            let total_dirs = folder.as_ref().map(|f| f.total_dirs.max(1)).unwrap_or(1);
-            let scanned_dirs = (total_dirs - pending).max(0);
-            let progress = ((scanned_dirs as f64 / total_dirs as f64) * 100.0).round();
-            let disc_active = active_discovery
-                .lock()
-                .unwrap()
-                .contains(&normalize_asset_path(&task.folder_root));
-            let done = pending == 0 && !disc_active;
-            db.lock().unwrap().update_folder_progress(
-                &task.folder_root,
-                progress,
-                scanned_dirs,
-                total_dirs,
-                if done { "idle" } else { "scanning" },
-            );
+            // Coordinate completion atomically under `active_discovery` lock
+            // so the discovery thread and queue processor can never race.
+            let norm_root = normalize_asset_path(&task.folder_root);
+            let (pending, total_dirs, scanned_dirs, disc_active, done, folder) = {
+                let active = active_discovery.lock().unwrap();
+                let disc_active = active.contains(&norm_root);
+                let mut d = db.lock().unwrap();
+                let pending = d.count_pending_queue_tasks_for_folder(&task.folder_root);
+                let folder = d.get_folder_by_path(&task.folder_root);
+                let total_dirs = folder
+                    .as_ref()
+                    .map(|f| f.total_dirs.max(pending).max(1))
+                    .unwrap_or_else(|| pending.max(1));
+                let scanned_dirs = (total_dirs - pending).clamp(0, total_dirs);
+                let done = pending == 0 && !disc_active;
+                let progress = if done {
+                    100.0
+                } else {
+                    compute_in_progress_pct(scanned_dirs, total_dirs)
+                };
+                d.update_folder_progress(
+                    &task.folder_root,
+                    progress,
+                    scanned_dirs,
+                    total_dirs,
+                    if done { "idle" } else { "scanning" },
+                );
+                (pending, total_dirs, scanned_dirs, disc_active, done, folder)
+            };
             let due = last_progress
                 .map(|t| t.elapsed() >= PROGRESS_MIN_INTERVAL)
                 .unwrap_or(true);
-            if done || due {
-                last_progress = Some(Instant::now());
-                emit_app(
-                    &app,
-                    "indexing:progress",
-                    serde_json::json!({
-                        "isIndexing": !done,
-                        "folderPath": task.folder_root,
-                        "totalFound": folder.as_ref().map(|f| f.asset_count).unwrap_or(0),
-                        "processed": scanned_dirs,
-                        "totalDirs": total_dirs,
-                        "scannedDirs": scanned_dirs,
-                        "discoveredDirs": total_dirs,
-                        "currentFolder": task.dir_path,
-                        "phase": if done { "idle" } else if disc_active { "discovering" } else { "scanning" },
-                        "queueRemaining": pending
-                    }),
-                );
-            }
             if done {
                 let (count, _) = db.lock().unwrap().update_folder_usn_and_stats(
                     &task.folder_root,
@@ -926,12 +985,47 @@ fn kick_queue_inner(
                 );
                 emit_app(
                     &app,
+                    "indexing:progress",
+                    serde_json::json!({
+                        "isIndexing": false,
+                        "folderPath": task.folder_root,
+                        "totalFound": count,
+                        "processed": total_dirs,
+                        "totalDirs": total_dirs,
+                        "scannedDirs": total_dirs,
+                        "discoveredDirs": total_dirs,
+                        "currentFolder": task.dir_path,
+                        "phase": "idle",
+                        "queueRemaining": 0
+                    }),
+                );
+                emit_app(
+                    &app,
                     "scan:complete",
                     serde_json::json!({
                         "folderPath": task.folder_root,
                         "totalFound": count,
                         "checkedDirs": total_dirs,
                         "changedDirs": total_dirs
+                    }),
+                );
+            } else if due {
+                last_progress = Some(Instant::now());
+                let asset_count = db.lock().unwrap().count_assets_for_folder(&task.folder_root);
+                emit_app(
+                    &app,
+                    "indexing:progress",
+                    serde_json::json!({
+                        "isIndexing": true,
+                        "folderPath": task.folder_root,
+                        "totalFound": asset_count,
+                        "processed": scanned_dirs,
+                        "totalDirs": total_dirs,
+                        "scannedDirs": scanned_dirs,
+                        "discoveredDirs": total_dirs,
+                        "currentFolder": task.dir_path,
+                        "phase": if disc_active { "discovering" } else { "scanning" },
+                        "queueRemaining": pending
                     }),
                 );
             }
@@ -1126,15 +1220,75 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+fn compute_in_progress_pct(scanned: i64, total: i64) -> f64 {
+    if total <= 0 {
+        return 0.0;
+    }
+    ((scanned as f64 / total as f64) * 100.0).floor().clamp(0.0, 99.0)
+}
+
+/// Safety-net sweep: if any mounted folder still says `status == 'scanning'`
+/// while neither discovery nor any queued task exists for it, finalize it to
+/// `'idle'` (100%) and emit `scan:complete` so the UI can never stay stuck.
+fn reconcile_stuck_scanning_folders(
+    db: &Arc<Mutex<AssetDatabase>>,
+    app: &Option<AppHandle>,
+    active_discovery: &Arc<Mutex<HashSet<String>>>,
+) {
+    let mut completed_events: Vec<(String, i64, i64)> = Vec::new();
+    {
+        let active = active_discovery.lock().unwrap();
+        let mut d = db.lock().unwrap();
+        let folders = d.get_mounted_folders();
+        for f in folders {
+            if f.status != "scanning" {
+                continue;
+            }
+            let norm = normalize_asset_path(&f.path);
+            if active.contains(&norm) {
+                continue;
+            }
+            if d.count_pending_queue_tasks_for_folder(&f.path) > 0 {
+                continue;
+            }
+            let total = f.total_dirs.max(f.scanned_dirs);
+            d.update_folder_progress(&f.path, 100.0, total, total, "idle");
+            let (count, _) =
+                d.update_folder_usn_and_stats(&f.path, &f.usn_journal_id, &f.last_known_usn, now_ms());
+            completed_events.push((f.path, count, total));
+        }
+    }
+    for (folder_path, count, total) in completed_events {
+        emit_app(
+            app,
+            "indexing:progress",
+            serde_json::json!({
+                "isIndexing": false,
+                "folderPath": folder_path,
+                "totalFound": count,
+                "processed": total,
+                "totalDirs": total,
+                "scannedDirs": total,
+                "discoveredDirs": total,
+                "phase": "idle",
+                "queueRemaining": 0
+            }),
+        );
+        emit_app(
+            app,
+            "scan:complete",
+            serde_json::json!({
+                "folderPath": folder_path,
+                "totalFound": count,
+                "checkedDirs": total,
+                "changedDirs": total
+            }),
+        );
+    }
+}
+
 fn host_log(data_dir: &PathBuf, msg: &str) {
     let line = format!("{} [SYNC] {msg}\n", now_ms());
     println!("[SYNC] {msg}");
-    let _ = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(data_dir.join("debug.log"))
-        .and_then(|mut f| {
-            use std::io::Write;
-            f.write_all(line.as_bytes())
-        });
+    crate::database::append_bounded_log(&data_dir.join("debug.log"), &line);
 }

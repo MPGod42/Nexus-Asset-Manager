@@ -2,32 +2,40 @@
 //!
 //! Explorer loads a dedicated React shell. The selected file is exposed through
 //! a WebView2 virtual host mapping so media elements and document fetches work
-//! normally. The environment and controller are process-wide: Unload parks the
-//! controller instead of tearing Edge down, so later previews are a reparent +
-//! postMessage rather than a 1–2s browser spawn.
+//! normally. The environment and controller are reused per thread: Unload mutes,
+//! unloads the React preview, and parks the controller instead of tearing Edge
+//! down, so later previews are a reparent + postMessage rather than a 1–2s
+//! browser spawn. If the browser/renderer crashes or controller creation fails,
+//! the cached environment is invalidated and recreated automatically.
 
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{mpsc, Arc};
+use std::time::{Duration, SystemTime};
 
 use webview2_com::{
-    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, ExecuteScriptCompletedHandler,
+    BrowserProcessExitedEventHandler, CoreWebView2EnvironmentOptions,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    ExecuteScriptCompletedHandler,
     Microsoft::Web::WebView2::Win32::{
         CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
-        ICoreWebView2Controller2, ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
-        ICoreWebView2Settings3, ICoreWebView2_3, COREWEBVIEW2_COLOR,
-        COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW, COREWEBVIEW2_RELEASE_CHANNELS_STABLE,
+        ICoreWebView2Controller2, ICoreWebView2Environment, ICoreWebView2Environment5,
+        ICoreWebView2EnvironmentOptions, ICoreWebView2Settings3, ICoreWebView2_3, ICoreWebView2_8,
+        COREWEBVIEW2_BROWSER_PROCESS_EXIT_KIND, COREWEBVIEW2_COLOR,
+        COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW, COREWEBVIEW2_PROCESS_FAILED_KIND,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+        COREWEBVIEW2_RELEASE_CHANNELS_STABLE,
     },
-    WebMessageReceivedEventHandler,
+    ProcessFailedEventHandler, WebMessageReceivedEventHandler,
 };
 use windows061::core::{Error, Interface, Result, PCWSTR, PWSTR};
 use windows061::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows061::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows061::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW};
 
 use crate::log;
 
@@ -35,6 +43,15 @@ const APP_HOST: &str = "nexus-preview.local";
 const FILE_HOST: &str = "nexus-file.local";
 pub const WM_WEBVIEW_MESSAGE: u32 = 0x8000 + 3;
 pub const WM_WEBVIEW_READY: u32 = 0x8000 + 4;
+pub const WM_WEBVIEW_FAILED: u32 = 0x8000 + 5;
+
+/// Strict ceilings for synchronous Explorer preview transcoding & disk cache.
+/// Large movies must stream directly in WebView2 rather than re-encoding
+/// multi-GB files onto the user's disk on the prevhost UI thread.
+const MAX_SYNC_VIDEO_TRANSCODE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SYNC_AUDIO_TRANSCODE_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_SYNC_IMAGE_TRANSCODE_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_EXPLORER_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 
 const BROWSER_ARGS: &str = "\
 --disable-features=Translate,msSmartScreenProtection,BackForwardCache,InterestFeedContentSuggestions,CalculateNativeWinOcclusion \
@@ -53,9 +70,11 @@ pub struct WebViewHost {
     webview: ICoreWebView2,
     messages: mpsc::Receiver<String>,
     message_token: i64,
+    process_failed_token: i64,
     page_ready: bool,
     notify: Arc<AtomicIsize>,
     pending_notify: Arc<AtomicBool>,
+    dead: Arc<AtomicBool>,
 }
 
 struct PendingAttach {
@@ -72,6 +91,8 @@ thread_local! {
     static PENDING: RefCell<Option<PendingAttach>> = const { RefCell::new(None) };
     static CREATING: Cell<bool> = const { Cell::new(false) };
     static PARK_HWND: Cell<isize> = const { Cell::new(0) };
+    static RECOVERY_ATTEMPT: Cell<u32> = const { Cell::new(0) };
+    static USE_FALLBACK_UDF: Cell<bool> = const { Cell::new(false) };
 }
 
 impl WebViewHost {
@@ -94,6 +115,7 @@ impl WebViewHost {
             })?;
             host.controller.SetIsVisible(true)?;
         }
+        host.set_muted(false);
         host.set_transparent(is_model_path(file_path));
         let mapped_path =
             prepare_browser_asset(file_path).unwrap_or_else(|| PathBuf::from(file_path));
@@ -112,28 +134,80 @@ impl WebViewHost {
     ) -> Option<Self> {
         set_ready_notify(notify);
         if let Some(mut host) = take_parked() {
-            host.set_notify(notify);
-            if host.reparent(parent, width, height).is_ok() {
-                let _ = host.navigate(file_path);
-                return Some(host);
+            if !host.is_dead() {
+                host.set_notify(notify);
+                host.set_muted(false);
+                if host.reparent(parent, width, height).is_ok() {
+                    match host.navigate(file_path) {
+                        Ok(()) => return Some(host),
+                        Err(err) => log::write(&format!(
+                            "Explorer WebView2 parked navigate failed ({err}); recreating controller"
+                        )),
+                    }
+                } else {
+                    log::write("Explorer WebView2 parked reparent failed; recreating controller");
+                }
+            } else {
+                log::write("Explorer WebView2 parked controller was dead; discarding");
             }
             drop(host);
+            invalidate_environment("parked host unusable");
         }
         start_create(parent, width, height, file_path, notify);
         None
     }
 
     pub fn take_ready() -> Option<Self> {
-        take_parked()
+        let host = take_parked()?;
+        if host.is_dead() {
+            drop(host);
+            return None;
+        }
+        Some(host)
+    }
+
+    pub fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::SeqCst)
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        if let Ok(v8) = self.webview.cast::<ICoreWebView2_8>() {
+            unsafe {
+                let _ = v8.SetIsMuted(muted);
+            }
+        }
+    }
+
+    pub fn post_unload(&self) {
+        let message = serde_json::json!({
+            "type": "nexus-preview",
+            "command": "unload",
+        });
+        let _ = self.post_json(&message);
     }
 
     pub fn park(self) {
         self.set_notify(0);
+        // Always mute and instruct the React shell to unmount media immediately
+        // so audio/video never keeps playing after Explorer calls Unload().
+        self.set_muted(true);
+        self.post_unload();
+
+        if self.is_dead() {
+            log::write("Dropping dead Explorer WebView2 instead of parking");
+            drop(self);
+            return;
+        }
+
         unsafe {
             let _ = self.controller.SetIsVisible(false);
         }
         let park = parking_hwnd();
-        let _ = self.reparent(park.0 as isize, 8, 8);
+        if !hwnd_is_alive(park) || self.reparent(park.0 as isize, 8, 8).is_err() {
+            log::write("Explorer WebView2 park reparent failed; dropping controller");
+            drop(self);
+            return;
+        }
         let _ = self.set_visible(false);
         PARKED.with(|slot| {
             if let Some(old) = slot.replace(Some(self)) {
@@ -174,6 +248,13 @@ impl WebViewHost {
     }
 
     pub fn navigate(&mut self, file_path: &str) -> Result<()> {
+        if self.is_dead() {
+            return Err(Error::new(
+                windows061::core::HRESULT(0x80004005u32 as i32),
+                "WebView2 process has failed",
+            ));
+        }
+        self.set_muted(false);
         self.set_transparent(is_model_path(file_path));
         let mapped_path =
             prepare_browser_asset(file_path).unwrap_or_else(|| PathBuf::from(file_path));
@@ -189,6 +270,7 @@ impl WebViewHost {
     }
 
     pub fn warmup_shell(&mut self) -> Result<()> {
+        self.set_muted(true);
         self.set_transparent(false);
         self.map_app_root()?;
         if let Some(url) = shell_url(true) {
@@ -341,13 +423,34 @@ pub fn prewarm() {
             windows061::Win32::System::Com::COINIT_APARTMENTTHREADED,
         );
     }
-    if PARKED.with(|slot| slot.borrow().is_some()) || CREATING.get() {
+    if PARKED.with(|slot| slot.borrow().as_ref().is_some_and(|h| !h.is_dead())) || CREATING.get() {
         return;
     }
     CREATING.set(true);
     start_environment(|env| {
         let park = parking_hwnd();
         create_controller_async(env, park);
+    });
+}
+
+pub fn clear_pending_for(notify: isize) {
+    PENDING.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        if borrow.as_ref().is_some_and(|p| p.notify == notify) {
+            *borrow = None;
+        }
+    });
+}
+
+pub fn invalidate_environment(reason: &str) {
+    log::write(&format!("Invalidating Explorer WebView2 environment: {reason}"));
+    WEBVIEW_ENVIRONMENT.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+    PARKED.with(|slot| {
+        if let Some(old) = slot.borrow_mut().take() {
+            drop(old);
+        }
     });
 }
 
@@ -372,6 +475,39 @@ fn start_create(parent: isize, width: i32, height: i32, path: &str, notify: isiz
     });
 }
 
+fn attach_browser_exit_handler(environment: &ICoreWebView2Environment) {
+    let Ok(env5) = environment.cast::<ICoreWebView2Environment5>() else {
+        return;
+    };
+    let handler = BrowserProcessExitedEventHandler::create(Box::new(move |_, args| {
+        let mut kind = COREWEBVIEW2_BROWSER_PROCESS_EXIT_KIND::default();
+        let mut pid = 0u32;
+        if let Some(args) = args {
+            unsafe {
+                let _ = args.BrowserProcessExitKind(&mut kind);
+                let _ = args.BrowserProcessId(&mut pid);
+            }
+        }
+        log::write(&format!(
+            "Explorer WebView2 browser process exited (kind={} browser_pid={pid}); clearing cached environment",
+            kind.0
+        ));
+        WEBVIEW_ENVIRONMENT.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+        PARKED.with(|slot| {
+            if let Some(old) = slot.borrow_mut().take() {
+                drop(old);
+            }
+        });
+        Ok(())
+    }));
+    let mut token = 0i64;
+    unsafe {
+        let _ = env5.add_BrowserProcessExited(&handler, &mut token);
+    }
+}
+
 fn start_environment(on_ready: impl FnOnce(ICoreWebView2Environment) + 'static) {
     if let Some(env) = WEBVIEW_ENVIRONMENT.with(|slot| slot.borrow().clone()) {
         CREATING.set(true);
@@ -380,23 +516,31 @@ fn start_environment(on_ready: impl FnOnce(ICoreWebView2Environment) + 'static) 
     }
     let started = std::time::Instant::now();
     let options = environment_options();
-    let user_data_w = wide(&user_data_dir().to_string_lossy());
+    let udf = user_data_dir();
+    let _ = std::fs::create_dir_all(&udf);
+    let user_data_w = wide(&udf.to_string_lossy());
     let mut on_ready = Some(on_ready);
     let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
         move |error_code, environment| {
-            if error_code.is_err() {
+            if let Err(err) = error_code {
                 CREATING.set(false);
-                log::write("Explorer WebView2 environment failed");
+                let hr = err.code().0;
+                log::write_hresult("Explorer WebView2 environment failed", hr);
+                handle_creation_failure(hr);
                 return Ok(());
             }
             let Some(environment) = environment else {
                 CREATING.set(false);
+                log::write("Explorer WebView2 environment completed with null interface");
+                handle_creation_failure(0x80004005u32 as i32);
                 return Ok(());
             };
+            attach_browser_exit_handler(&environment);
             WEBVIEW_ENVIRONMENT.with(|slot| *slot.borrow_mut() = Some(environment.clone()));
             log::write(&format!(
-                "Explorer WebView2 environment ready in {} ms",
-                started.elapsed().as_millis()
+                "Explorer WebView2 environment ready in {} ms (fallback_udf={})",
+                started.elapsed().as_millis(),
+                USE_FALLBACK_UDF.get()
             ));
             if let Some(cb) = on_ready.take() {
                 cb(environment);
@@ -405,63 +549,155 @@ fn start_environment(on_ready: impl FnOnce(ICoreWebView2Environment) + 'static) 
         },
     ));
     unsafe {
-        if CreateCoreWebView2EnvironmentWithOptions(
+        if let Err(err) = CreateCoreWebView2EnvironmentWithOptions(
             PCWSTR::null(),
             PCWSTR(user_data_w.as_ptr()),
             &options,
             &handler,
-        )
-        .is_err()
-        {
+        ) {
             CREATING.set(false);
-            log::write("Explorer WebView2 environment create call failed");
+            log::write_hresult(
+                "Explorer WebView2 environment create call failed",
+                err.code().0,
+            );
+            handle_creation_failure(err.code().0);
         }
     }
 }
 
 fn create_controller_async(environment: ICoreWebView2Environment, parent: HWND) {
     let started = std::time::Instant::now();
+    if !hwnd_is_alive(parent) {
+        CREATING.set(false);
+        PARK_HWND.with(|slot| slot.set(0));
+        log::write("Explorer WebView2 parking HWND invalid before controller create");
+        handle_creation_failure(0x80070578u32 as i32);
+        return;
+    }
     let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
         move |error_code, controller| {
             CREATING.set(false);
-            if error_code.is_err() {
-                log::write("Explorer WebView2 controller failed");
+            if let Err(err) = error_code {
+                let hr = err.code().0;
+                log::write_hresult("Explorer WebView2 controller failed", hr);
+                handle_creation_failure(hr);
                 return Ok(());
             }
             let Some(controller) = controller else {
+                log::write("Explorer WebView2 controller completed with null interface");
+                handle_creation_failure(0x80004005u32 as i32);
                 return Ok(());
             };
             match finish_controller(controller) {
                 Ok(mut host) => {
+                    RECOVERY_ATTEMPT.set(0);
                     log::write(&format!(
                         "Explorer WebView2 controller ready in {} ms",
                         started.elapsed().as_millis()
                     ));
                     if let Some(pending) = PENDING.with(|slot| slot.borrow_mut().take()) {
-                        host.set_notify(pending.notify);
-                        let _ = host.reparent(pending.parent, pending.width, pending.height);
-                        let _ = host.navigate(&pending.path);
-                        notify_ready(pending.notify);
+                        let parent_hwnd = hwnd_from_isize(pending.parent);
+                        let notify_hwnd = hwnd_from_isize(pending.notify);
+                        if hwnd_is_alive(parent_hwnd) && hwnd_is_alive(notify_hwnd) {
+                            host.set_notify(pending.notify);
+                            host.set_muted(false);
+                            if host
+                                .reparent(pending.parent, pending.width, pending.height)
+                                .is_ok()
+                            {
+                                let _ = host.navigate(&pending.path);
+                                PARKED.with(|slot| *slot.borrow_mut() = Some(host));
+                                notify_ready(pending.notify);
+                                return Ok(());
+                            }
+                            log::write("Explorer WebView2 reparent to pending host failed");
+                        } else {
+                            // User already navigated away / unloaded before WebView2
+                            // finished starting up; keep muted & parked so audio never plays.
+                            host.set_muted(true);
+                            let _ = host.warmup_shell();
+                        }
                     } else {
                         let _ = host.warmup_shell();
                     }
                     PARKED.with(|slot| *slot.borrow_mut() = Some(host));
                 }
                 Err(err) => {
-                    log::write(&format!("Explorer WebView2 controller setup failed: {err}"))
+                    log::write(&format!("Explorer WebView2 controller setup failed: {err}"));
+                    handle_creation_failure(err.code().0);
                 }
             }
             Ok(())
         },
     ));
     unsafe {
-        if environment
-            .CreateCoreWebView2Controller(parent, &handler)
-            .is_err()
-        {
+        if let Err(err) = environment.CreateCoreWebView2Controller(parent, &handler) {
             CREATING.set(false);
-            log::write("Explorer WebView2 controller create call failed");
+            log::write_hresult(
+                "Explorer WebView2 controller create call failed",
+                err.code().0,
+            );
+            handle_creation_failure(err.code().0);
         }
+    }
+}
+
+/// Self-heal when WebView2 environment or controller creation fails:
+/// 1) Drop the cached (likely stale/dead) environment and reset an invalid parking HWND.
+/// 2) Attempt 1: retry with a fresh environment.
+/// 3) Attempt 2: switch to an isolated per-PID recovery user-data directory in case the
+///    shared profile is locked or corrupted by a wedged Edge process, then retry once more.
+/// 4) If still failing, notify the waiting PreviewUi so it falls back instead of hanging.
+fn handle_creation_failure(hr: i32) {
+    WEBVIEW_ENVIRONMENT.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+    PARKED.with(|slot| {
+        if let Some(old) = slot.borrow_mut().take() {
+            drop(old);
+        }
+    });
+    let current_park = PARK_HWND.with(|slot| slot.get());
+    if current_park != 0 && !hwnd_is_alive(hwnd_from_isize(current_park)) {
+        PARK_HWND.with(|slot| slot.set(0));
+    }
+
+    let has_pending = PENDING.with(|slot| slot.borrow().is_some());
+    let attempt = RECOVERY_ATTEMPT.get();
+
+    if has_pending && attempt == 0 {
+        RECOVERY_ATTEMPT.set(1);
+        log::write(&format!(
+            "Retrying Explorer WebView2 creation with fresh environment (prev HRESULT=0x{:08X})",
+            hr as u32
+        ));
+        CREATING.set(true);
+        start_environment(|env| {
+            let park = parking_hwnd();
+            create_controller_async(env, park);
+        });
+        return;
+    }
+
+    if has_pending && attempt == 1 && !USE_FALLBACK_UDF.get() {
+        RECOVERY_ATTEMPT.set(2);
+        USE_FALLBACK_UDF.set(true);
+        log::write(&format!(
+            "Retrying Explorer WebView2 with isolated recovery profile (prev HRESULT=0x{:08X})",
+            hr as u32
+        ));
+        CREATING.set(true);
+        start_environment(|env| {
+            let park = parking_hwnd();
+            create_controller_async(env, park);
+        });
+        return;
+    }
+
+    // Reset attempt counter so the next user selection gets a fresh recovery budget.
+    RECOVERY_ATTEMPT.set(0);
+    if let Some(pending) = PENDING.with(|slot| slot.borrow_mut().take()) {
+        notify_failed(pending.notify);
     }
 }
 
@@ -470,6 +706,7 @@ fn finish_controller(controller: ICoreWebView2Controller) -> Result<WebViewHost>
     apply_settings(&webview);
     let notify = Arc::new(AtomicIsize::new(0));
     let pending_notify = Arc::new(AtomicBool::new(false));
+    let dead = Arc::new(AtomicBool::new(false));
     let (message_tx, message_rx) = mpsc::channel();
     let notify_cb = notify.clone();
     let pending_cb = pending_notify.clone();
@@ -502,14 +739,47 @@ fn finish_controller(controller: ICoreWebView2Controller) -> Result<WebViewHost>
     unsafe {
         webview.add_WebMessageReceived(&message_handler, &mut message_token)?;
     }
+
+    let dead_cb = dead.clone();
+    let notify_fail = notify.clone();
+    let process_failed_handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+        let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+        if let Some(args) = args {
+            unsafe {
+                let _ = args.ProcessFailedKind(&mut kind);
+            }
+        }
+        log::write(&format!(
+            "Explorer WebView2 ProcessFailed (kind={}); marking host for recovery",
+            kind.0
+        ));
+        dead_cb.store(true, Ordering::SeqCst);
+        if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
+            WEBVIEW_ENVIRONMENT.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        }
+        let hwnd = notify_fail.load(Ordering::SeqCst);
+        if hwnd != 0 {
+            notify_failed(hwnd);
+        }
+        Ok(())
+    }));
+    let mut process_failed_token = 0i64;
+    unsafe {
+        let _ = webview.add_ProcessFailed(&process_failed_handler, &mut process_failed_token);
+    }
+
     Ok(WebViewHost {
         controller,
         webview,
         messages: message_rx,
         message_token,
+        process_failed_token,
         page_ready: false,
         notify,
         pending_notify,
+        dead,
     })
 }
 
@@ -537,12 +807,14 @@ fn get_environment_blocking() -> Result<ICoreWebView2Environment> {
     let started = std::time::Instant::now();
     let (env_tx, env_rx) = mpsc::channel();
     let options = environment_options();
-    let user_data_w = wide(&user_data_dir().to_string_lossy());
+    let udf = user_data_dir();
+    let _ = std::fs::create_dir_all(&udf);
+    let user_data_w = wide(&udf.to_string_lossy());
     let env_handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
         move |error_code, environment| {
             let result = (|| {
-                if error_code.is_err() {
-                    return Err(Error::from_win32());
+                if let Err(err) = error_code {
+                    return Err(err);
                 }
                 environment.ok_or_else(Error::from_win32)
             })();
@@ -564,6 +836,7 @@ fn get_environment_blocking() -> Result<ICoreWebView2Environment> {
             &e.to_string(),
         )
     })??;
+    attach_browser_exit_handler(&environment);
     WEBVIEW_ENVIRONMENT.with(|slot| *slot.borrow_mut() = Some(environment.clone()));
     log::write(&format!(
         "Explorer WebView2 environment ready in {} ms",
@@ -580,8 +853,8 @@ fn create_controller_blocking(
     let controller_handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
         move |error_code, controller| {
             let result = (|| {
-                if error_code.is_err() {
-                    return Err(Error::from_win32());
+                if let Err(err) = error_code {
+                    return Err(err);
                 }
                 controller.ok_or_else(Error::from_win32)
             })();
@@ -638,10 +911,29 @@ fn notify_ready(hwnd: isize) {
     }
 }
 
+fn notify_failed(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let _ = PostMessageW(
+            Some(hwnd_from_isize(hwnd)),
+            WM_WEBVIEW_FAILED,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+}
+
 impl Drop for WebViewHost {
     fn drop(&mut self) {
         unsafe {
             let _ = self.webview.remove_WebMessageReceived(self.message_token);
+            if self.process_failed_token != 0 {
+                let _ = self
+                    .webview
+                    .remove_ProcessFailed(self.process_failed_token);
+            }
             let _ = self.controller.Close();
         }
     }
@@ -651,10 +943,18 @@ fn hwnd_from_isize(value: isize) -> HWND {
     HWND(value as *mut _)
 }
 
+fn hwnd_is_alive(hwnd: HWND) -> bool {
+    !hwnd.0.is_null() && unsafe { IsWindow(Some(hwnd)).as_bool() }
+}
+
 fn parking_hwnd() -> HWND {
     let existing = PARK_HWND.with(|slot| slot.get());
     if existing != 0 {
-        return hwnd_from_isize(existing);
+        let hwnd = hwnd_from_isize(existing);
+        if hwnd_is_alive(hwnd) {
+            return hwnd;
+        }
+        PARK_HWND.with(|slot| slot.set(0));
     }
     register_park_class();
     let instance = unsafe {
@@ -739,7 +1039,12 @@ fn is_model_path(file_path: &str) -> bool {
 
 fn frontend_root() -> PathBuf {
     if let Ok(value) = std::env::var("NEXUS_PREVIEW_UI_ROOT") {
-        let path = PathBuf::from(value);
+        let mut path = PathBuf::from(value);
+        if path.is_relative() {
+            if let Ok(cwd) = std::env::current_dir() {
+                path = cwd.join(path);
+            }
+        }
         if path.is_dir() {
             return path;
         }
@@ -802,20 +1107,51 @@ fn dev_url() -> Option<String> {
         .unwrap_or_else(std::env::temp_dir)
         .join("NexusAssetManager")
         .join("explorer-preview-dev.url");
-    let value = std::fs::read_to_string(path)
+    let value = std::fs::read_to_string(&path)
         .ok()?
         .trim()
         .trim_end_matches('/')
         .to_string();
-    (!value.is_empty()).then_some(value)
+    if value.is_empty() {
+        return None;
+    }
+    // Guard against a stale explorer-preview-dev.url left behind after `npm run dev`
+    // exited: verify the local Vite server is actually accepting connections before
+    // routing Explorer previews to it.
+    if !is_local_dev_server_alive(&value) {
+        return None;
+    }
+    Some(value)
+}
+
+fn is_local_dev_server_alive(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .unwrap_or(url);
+    let host_port = rest.split('/').next().unwrap_or("");
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().unwrap_or(80)),
+        None => (host_port, 80),
+    };
+    let ip = match host {
+        "localhost" | "127.0.0.1" => [127, 0, 0, 1],
+        _ => return true,
+    };
+    let addr = SocketAddr::from((ip, port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(40)).is_ok()
 }
 
 fn user_data_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
+    let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
-        .join("NexusAssetManager")
-        .join("ExplorerPreviewWebView2")
+        .join("NexusAssetManager");
+    if USE_FALLBACK_UDF.get() {
+        base.join(format!("ExplorerPreviewWebView2-r{}", std::process::id()))
+    } else {
+        base.join("ExplorerPreviewWebView2")
+    }
 }
 
 fn encode_query(value: &str) -> String {
@@ -841,29 +1177,48 @@ fn prepare_browser_asset(file_path: &str) -> Option<PathBuf> {
         .and_then(|e| e.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let (output_ext, args) = if needs_image_transcode(&ext) {
+    let (output_ext, max_source_bytes, args) = if needs_image_transcode(&ext) {
         (
             "png",
-            vec!["-map", "0:v:0", "-frames:v", "1", "-c:v", "png"],
+            MAX_SYNC_IMAGE_TRANSCODE_BYTES,
+            vec![
+                "-map",
+                "0:v:0",
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale='min(2048,iw)':'min(2048,ih)':force_original_aspect_ratio=decrease",
+                "-c:v",
+                "png",
+            ],
         )
     } else if needs_video_transcode(&ext) {
+        // Only legacy non-Chromium containers (avi/wmv/flv) reach here, capped to
+        // a bounded 720p/60s preview so Explorer never freezes or fills the disk.
         (
             "mp4",
+            MAX_SYNC_VIDEO_TRANSCODE_BYTES,
             vec![
+                "-t",
+                "60",
                 "-map",
                 "0:v:0",
                 "-map",
                 "0:a:0?",
+                "-vf",
+                "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2",
                 "-c:v",
                 "libx264",
                 "-preset",
                 "ultrafast",
                 "-crf",
-                "23",
+                "25",
                 "-c:a",
                 "aac",
                 "-ac",
                 "2",
+                "-b:a",
+                "128k",
                 "-movflags",
                 "+faststart",
             ],
@@ -871,6 +1226,7 @@ fn prepare_browser_asset(file_path: &str) -> Option<PathBuf> {
     } else if needs_audio_transcode(&ext) {
         (
             "wav",
+            MAX_SYNC_AUDIO_TRANSCODE_BYTES,
             vec!["-vn", "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2"],
         )
     } else {
@@ -879,15 +1235,22 @@ fn prepare_browser_asset(file_path: &str) -> Option<PathBuf> {
     if !source.is_file() {
         return None;
     }
-    let ffmpeg = find_ffmpeg()?;
     let metadata = std::fs::metadata(source).ok()?;
+    if metadata.len() == 0 || metadata.len() > max_source_bytes {
+        log::write(&format!(
+            "Skipping sync Explorer transcode for large {ext} file ({} MB)",
+            metadata.len() / (1024 * 1024)
+        ));
+        return None;
+    }
+    let ffmpeg = find_ffmpeg()?;
     let mut hasher = DefaultHasher::new();
     source.to_string_lossy().hash(&mut hasher);
     metadata.len().hash(&mut hasher);
     metadata
         .modified()
         .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .hash(&mut hasher);
     output_ext.hash(&mut hasher);
@@ -897,7 +1260,8 @@ fn prepare_browser_asset(file_path: &str) -> Option<PathBuf> {
         .join("NexusAssetManager")
         .join("ExplorerPreviewCache");
     let _ = std::fs::create_dir_all(&cache_dir);
-    let output = cache_dir.join(format!("{:016x}.{output_ext}", hasher.finish()));
+    let stem = format!("{:016x}", hasher.finish());
+    let output = cache_dir.join(format!("{stem}.{output_ext}"));
     if output.is_file()
         && std::fs::metadata(&output)
             .map(|m| m.len() > 0)
@@ -905,6 +1269,8 @@ fn prepare_browser_asset(file_path: &str) -> Option<PathBuf> {
     {
         return Some(output);
     }
+    prune_cache_dir(&cache_dir, MAX_EXPLORER_CACHE_BYTES);
+    let tmp = cache_dir.join(format!("{stem}.tmp.{output_ext}"));
     let mut command = Command::new(ffmpeg);
     command
         .arg("-hide_banner")
@@ -918,23 +1284,58 @@ fn prepare_browser_asset(file_path: &str) -> Option<PathBuf> {
         command.arg(arg);
     }
     command
-        .arg(&output)
+        .arg(&tmp)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000 | 0x00000020);
+        command.creation_flags(0x08000000 | 0x00004000);
     }
-    if command.status().map(|s| s.success()).unwrap_or(false)
-        && std::fs::metadata(&output)
+    let ok = command.status().map(|s| s.success()).unwrap_or(false)
+        && std::fs::metadata(&tmp)
             .map(|m| m.len() > 0)
-            .unwrap_or(false)
-    {
+            .unwrap_or(false);
+    if ok && std::fs::rename(&tmp, &output).is_ok() {
+        prune_cache_dir(&cache_dir, MAX_EXPLORER_CACHE_BYTES);
         Some(output)
     } else {
-        let _ = std::fs::remove_file(&output);
+        let _ = std::fs::remove_file(&tmp);
         None
+    }
+}
+
+/// Evict oldest cached preview files whenever the folder exceeds `max_bytes`.
+fn prune_cache_dir(dir: &Path, max_bytes: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total: u64 = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let len = meta.len();
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        total = total.saturating_add(len);
+        files.push((path, len, modified));
+    }
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(_, _, modified)| *modified);
+    for (path, len, _) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
     }
 }
 
@@ -946,11 +1347,14 @@ fn needs_image_transcode(ext: &str) -> bool {
 }
 
 fn needs_video_transcode(ext: &str) -> bool {
-    matches!(ext, "mov" | "mkv" | "avi" | "wmv" | "flv")
+    // Chromium/Edge plays mp4, webm, m4v, ogv, mov, and mkv (H.264/HEVC/VP9/AV1)
+    // natively with Range streaming. Only legacy containers need FFmpeg.
+    matches!(ext, "avi" | "wmv" | "flv")
 }
 
 fn needs_audio_transcode(ext: &str) -> bool {
-    matches!(ext, "aac" | "m4a" | "aiff" | "aif" | "wma")
+    // Edge plays mp3, wav, ogg, opus, flac, aac, and m4a natively.
+    matches!(ext, "aiff" | "aif" | "wma")
 }
 
 fn find_ffmpeg() -> Option<PathBuf> {

@@ -427,7 +427,8 @@ export function analyzeTrackOffthread(
       copy.set(ch);
       return copy;
     });
-    worker.postMessage({ channels, sampleRate, peakPoints, specSlices, specBins });
+    const transferables = channels.map((ch) => ch.buffer);
+    worker.postMessage({ channels, sampleRate, peakPoints, specSlices, specBins }, transferables);
   });
 
   return {

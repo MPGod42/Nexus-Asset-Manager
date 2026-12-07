@@ -57,7 +57,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .register_asynchronous_uri_scheme_protocol("asset", |_ctx, request, responder| {
-            std::thread::spawn(move || {
+            tauri::async_runtime::spawn_blocking(move || {
                 responder.respond(protocol::handle_asset_request(request));
             });
         })
@@ -80,7 +80,9 @@ pub fn run() {
                 ai.set_resource_dir(resource_dir);
                 crate::jobs::cache_media_tools();
                 sync.set_app(app.handle().clone());
-                sync.start_startup_reconciliation();
+                // Startup reconciliation is triggered once the frontend requests
+                // `library_get_initial_state` (after React event listeners are
+                // mounted) so fast scans never emit `scan:complete` into the void.
                 apply_saved_preview_policy();
                 preview_handler::configure_explorer_preview_dev_url();
                 preview_handler::ensure_registered();
@@ -99,6 +101,7 @@ pub fn run() {
                         ai.unload_model();
                         sync.destroy();
                         crate::viewport3d::destroy();
+                        preview_handler::clear_explorer_preview_dev_url();
                     }
                     tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
                         crate::viewport3d::reapply_placement();

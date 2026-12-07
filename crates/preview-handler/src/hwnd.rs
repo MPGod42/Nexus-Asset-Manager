@@ -34,7 +34,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::log;
 use crate::settings::{self, ShadingMode};
 use crate::webview_commands::{parse_web_message, PreviewMessage};
-use crate::webview_host::{WebViewHost, WM_WEBVIEW_MESSAGE, WM_WEBVIEW_READY};
+use crate::webview_host::{
+    clear_pending_for, invalidate_environment, WebViewHost, WM_WEBVIEW_FAILED, WM_WEBVIEW_MESSAGE,
+    WM_WEBVIEW_READY,
+};
 use nexus_vk::{
     camera_matrices, load, load_from_bytes, LightingPreset, MeshData, OffscreenRenderer,
     OrbitCamera, VkViewport,
@@ -568,10 +571,10 @@ impl PreviewUi {
                 }
             }
         } else if is_text_extension(&ext) {
-            let data = std::fs::read(path).unwrap_or_default();
+            let data = read_file_prefix(path, 128 * 1024);
             self.load_text(&data, path);
         } else if is_image_extension(&ext) {
-            self.load_image(path);
+            self.load_text(b"Loading image preview...", path);
         } else if is_video_extension(&ext) || is_audio_extension(&ext) {
             self.load_text(b"Loading media preview...", path);
         } else {
@@ -584,16 +587,20 @@ impl PreviewUi {
         let parent = self.webview_parent_hwnd();
         let (width, height) = self.webview_parent_size();
         if let Some(webview) = self.webview.as_mut() {
-            if webview.reparent(parent, width, height).is_err() {
-                log::write("Explorer WebView2 reparent failed");
-                if let Some(old) = self.webview.take() {
-                    old.park();
-                }
+            if webview.is_dead() {
+                log::write("Active Explorer WebView2 is dead; dropping for recreation");
+                let _ = self.webview.take();
+                invalidate_environment("active webview dead");
+            } else if webview.reparent(parent, width, height).is_err() {
+                log::write("Explorer WebView2 reparent failed; dropping controller");
+                let _ = self.webview.take();
+                invalidate_environment("reparent failed");
             } else if let Err(err) = webview.navigate(path) {
-                log::write(&format!("Explorer WebView2 navigation failed: {err}"));
-                if let Some(old) = self.webview.take() {
-                    old.park();
-                }
+                log::write(&format!(
+                    "Explorer WebView2 navigation failed: {err}; dropping controller"
+                ));
+                let _ = self.webview.take();
+                invalidate_environment("navigate failed");
             } else {
                 self.layout();
                 return;
@@ -608,6 +615,46 @@ impl PreviewUi {
             None => {
                 self.webview_pending = true;
             }
+        }
+    }
+
+    fn handle_webview_failed(&mut self) {
+        let had_live = self.webview.take().is_some();
+        self.webview_pending = false;
+        if had_live {
+            invalidate_environment("ProcessFailed on active host");
+        }
+        if let Some(path) = self.pending_path.clone() {
+            let ext = std::path::Path::new(&path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if is_model_extension(&ext) {
+                // Native Vulkan viewport + toolbar remain usable even without WebView2.
+                self.layout();
+                self.schedule_present();
+                return;
+            }
+            if is_image_extension(&ext)
+                && std::fs::metadata(&path)
+                    .map(|m| m.len() <= 64 * 1024 * 1024)
+                    .unwrap_or(false)
+            {
+                self.load_image(&path);
+                return;
+            }
+            if !is_text_extension(&ext) {
+                self.load_text(
+                    b"WebView2 preview host recovered from an error.\r\nSelect another file or re-select this item to retry.",
+                    &path,
+                );
+                return;
+            }
+        }
+        self.layout();
+        unsafe {
+            let _ = InvalidateRect(self.host, None, true);
         }
     }
 
@@ -1086,7 +1133,10 @@ impl PreviewUi {
                     }
                     self.post_mesh_stats();
                 }
-                PreviewMessage::Ui { .. } => {
+                PreviewMessage::Ui { category } => {
+                    if category.as_deref() == Some("warmup") {
+                        continue;
+                    }
                     if !self.metrics.ui {
                         self.metrics.ui = true;
                         self.metrics.ui_ms = self.load_started.map(|t| t.elapsed().as_millis());
@@ -1162,6 +1212,9 @@ impl PreviewUi {
 
     pub fn destroy(&mut self) {
         self.dispose_renderer();
+        if hwnd_ok(self.host) {
+            clear_pending_for(self.host.0 as isize);
+        }
         if let Some(webview) = self.webview.take() {
             webview.park();
         }
@@ -1231,6 +1284,12 @@ unsafe extern "system" fn host_proc(
         WM_WEBVIEW_READY => {
             if !ui.is_null() {
                 (*ui).take_ready_webview();
+            }
+            LRESULT(0)
+        }
+        WM_WEBVIEW_FAILED => {
+            if !ui.is_null() {
+                (*ui).handle_webview_failed();
             }
             LRESULT(0)
         }
@@ -2030,6 +2089,16 @@ fn is_audio_extension(ext: &str) -> bool {
             | "aif"
             | "wma"
     )
+}
+
+fn read_file_prefix(path: &str, max_bytes: usize) -> Vec<u8> {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+    let _ = file.take(max_bytes as u64).read_to_end(&mut buf);
+    buf
 }
 
 fn decode_text(data: &[u8]) -> String {

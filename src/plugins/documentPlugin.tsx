@@ -111,11 +111,15 @@ function formatBytes(bytes: number): string {
   return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
 }
 
+const MAX_PREVIEW_BYTES = 10 * 1024 * 1024;
+const MAX_PREVIEW_LINES = 150_000;
+
 export const DocumentPreview: React.FC<DocPreviewProps> = ({ asset, onUpdateMetadata }) => {
   const [lines, setLines] = useState<string[]>([]);
   const [detectedEncoding, setDetectedEncoding] = useState<string>('UTF-8');
   const [selectedEncoding, setSelectedEncoding] = useState<string>('auto');
   const [isStreaming, setIsStreaming] = useState<boolean>(false);
+  const [isTruncated, setIsTruncated] = useState<boolean>(false);
   const [bytesLoaded, setBytesLoaded] = useState<number>(0);
   const [copied, setCopied] = useState(false);
   const [wrapLines, setWrapLines] = useState(true);
@@ -164,23 +168,43 @@ export const DocumentPreview: React.FC<DocPreviewProps> = ({ asset, onUpdateMeta
     setError(null);
     setLines([]);
     setBytesLoaded(0);
+    setIsTruncated(false);
     setIsStreaming(true);
 
     const streamDocument = async () => {
       try {
-        const response = await fetch(fileUrl, { signal: controller.signal });
-        if (!response.ok) {
+        const response = await fetch(fileUrl, {
+          signal: controller.signal,
+          headers: { Range: `bytes=0-${MAX_PREVIEW_BYTES - 1}` }
+        });
+        if (!response.ok && response.status !== 206) {
           throw new Error(`Failed to load file (${response.status} ${response.statusText})`);
+        }
+
+        let hitLimit = false;
+        const contentRange = response.headers.get('content-range');
+        if (contentRange) {
+          const totalMatch = contentRange.match(/\/(\d+)$/);
+          if (totalMatch && Number(totalMatch[1]) > MAX_PREVIEW_BYTES) {
+            hitLimit = true;
+          }
         }
 
         if (!response.body) {
           const buffer = await response.arrayBuffer();
           if (controller.signal.aborted) return;
-          const decoded = decodeDocumentBuffer(buffer, selectedEncoding === 'auto' ? undefined : selectedEncoding);
-          const parsedLines = decoded.text.split(/\r\n|\r|\n/);
+          const sliced = buffer.byteLength > MAX_PREVIEW_BYTES ? buffer.slice(0, MAX_PREVIEW_BYTES) : buffer;
+          if (buffer.byteLength > MAX_PREVIEW_BYTES) hitLimit = true;
+          const decoded = decodeDocumentBuffer(sliced, selectedEncoding === 'auto' ? undefined : selectedEncoding);
+          let parsedLines = decoded.text.split(/\r\n|\r|\n/);
+          if (parsedLines.length > MAX_PREVIEW_LINES) {
+            parsedLines = parsedLines.slice(0, MAX_PREVIEW_LINES);
+            hitLimit = true;
+          }
           setLines(parsedLines);
           setDetectedEncoding(decoded.encoding);
-          setBytesLoaded(buffer.byteLength);
+          setBytesLoaded(sliced.byteLength);
+          setIsTruncated(hitLimit);
           setIsStreaming(false);
           return;
         }
@@ -192,6 +216,7 @@ export const DocumentPreview: React.FC<DocPreviewProps> = ({ asset, onUpdateMeta
         const accumulatedLines: string[] = [];
         let firstChunk = true;
         let lastPaintTime = performance.now();
+        let paintedInitial = false;
 
         while (true) {
           const { done, value } = await reader.read();
@@ -199,7 +224,13 @@ export const DocumentPreview: React.FC<DocPreviewProps> = ({ asset, onUpdateMeta
           if (done) break;
           if (!value || value.length === 0) continue;
 
-          totalBytes += value.length;
+          let chunk = value;
+          if (totalBytes + chunk.length > MAX_PREVIEW_BYTES) {
+            const remaining = Math.max(0, MAX_PREVIEW_BYTES - totalBytes);
+            chunk = chunk.subarray(0, remaining);
+            hitLimit = true;
+          }
+          totalBytes += chunk.length;
 
           if (firstChunk) {
             firstChunk = false;
@@ -208,7 +239,7 @@ export const DocumentPreview: React.FC<DocPreviewProps> = ({ asset, onUpdateMeta
               encToUse = selectedEncoding;
               setDetectedEncoding(selectedEncoding.toUpperCase());
             } else {
-              encToUse = detectEncodingFromBytes(value);
+              encToUse = detectEncodingFromBytes(chunk);
               setDetectedEncoding(encToUse.toUpperCase());
             }
             try {
@@ -222,48 +253,57 @@ export const DocumentPreview: React.FC<DocPreviewProps> = ({ asset, onUpdateMeta
             decoder = new TextDecoder('utf-8', { fatal: false });
           }
 
-          const chunkText = decoder.decode(value, { stream: true });
+          const chunkText = decoder.decode(chunk, { stream: true });
           const combined = pendingText + chunkText;
           const parts = combined.split(/\r\n|\r|\n/);
           pendingText = parts.pop() || '';
 
           for (let i = 0; i < parts.length; i++) {
             accumulatedLines.push(parts[i]);
+            if (accumulatedLines.length >= MAX_PREVIEW_LINES) {
+              hitLimit = true;
+              break;
+            }
           }
 
-          // Immediate render on the very first batch so user sees text instantly without waiting
-          if (accumulatedLines.length <= 1000 && lines.length === 0) {
+          if (hitLimit) {
+            reader.cancel().catch(() => {});
+            break;
+          }
+
+          if (!paintedInitial && accumulatedLines.length > 0) {
+            paintedInitial = true;
             setLines([...accumulatedLines]);
             setBytesLoaded(totalBytes);
-            // Yield so React and browser paint the initial lines immediately
             await new Promise((resolve) => setTimeout(resolve, 0));
           } else {
             const now = performance.now();
-            // Dynamically populate lines on screen every ~30ms as chunks stream from disk
-            if (now - lastPaintTime > 30) {
+            if (now - lastPaintTime > 80) {
               setLines([...accumulatedLines]);
               setBytesLoaded(totalBytes);
               lastPaintTime = now;
-              // Yield to event loop so DOM updates and TanStack Virtualizer renders visible rows
               await new Promise((resolve) => setTimeout(resolve, 0));
             }
           }
         }
 
         // Flush remainder
-        if (decoder) {
-          const finalFlush = decoder.decode();
-          const remainder = pendingText + finalFlush;
-          if (remainder.length > 0 || accumulatedLines.length === 0) {
-            accumulatedLines.push(remainder);
+        if (!hitLimit) {
+          if (decoder) {
+            const finalFlush = decoder.decode();
+            const remainder = pendingText + finalFlush;
+            if (remainder.length > 0 || accumulatedLines.length === 0) {
+              accumulatedLines.push(remainder);
+            }
+          } else if (accumulatedLines.length === 0) {
+            accumulatedLines.push('');
           }
-        } else if (accumulatedLines.length === 0) {
-          accumulatedLines.push('');
         }
 
         if (!controller.signal.aborted) {
           setLines([...accumulatedLines]);
           setBytesLoaded(totalBytes);
+          setIsTruncated(hitLimit);
           setIsStreaming(false);
 
           if (onUpdateMetadata) {
@@ -368,6 +408,11 @@ export const DocumentPreview: React.FC<DocPreviewProps> = ({ asset, onUpdateMeta
                 <span className="streaming-pill" title="Streaming text asynchronously">
                   <span className="pulse-dot" />
                   <span>Streaming...</span>
+                </span>
+              )}
+              {!isStreaming && isTruncated && (
+                <span className="streaming-pill" title="Large file preview capped for performance. Open in Editor to view the entire file.">
+                  <span>Preview capped ({formatBytes(bytesLoaded)})</span>
                 </span>
               )}
             </div>

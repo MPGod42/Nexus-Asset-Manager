@@ -24,7 +24,7 @@ pub const PROG_ID: &str = "NexusAssetManager.Nexus3DPreviewHandler";
 pub const EXTENSIONS: &[&str] = &[".glb", ".gltf", ".obj", ".fbx", ".usdz", ".ply", ".stl"];
 /// Bump when the on-disk handler contract changes. The app re-registers if this
 /// is missing or older so a reinstall cannot leave Explorer on a blank DLL.
-pub const HANDLER_GENERATION: u32 = 5;
+pub const HANDLER_GENERATION: u32 = 6;
 
 const LEGACY_CLSID: &str = "{8895B1C6-B41F-4C1C-A562-0D564250409F}";
 const LEGACY_SHELLEX: &[&str] = &[

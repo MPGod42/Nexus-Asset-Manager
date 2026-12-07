@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 const CLSID: &str = "{02756A66-38A9-4249-916A-AC9BECA3142D}";
 /// Keep in sync with `crates/preview-handler/src/registration.rs`.
-const HANDLER_GENERATION: u32 = 5;
+const HANDLER_GENERATION: u32 = 6;
 
 pub fn handle_cli() -> bool {
     let args: Vec<String> = std::env::args().collect();
@@ -46,6 +46,15 @@ pub fn ensure_registered() {
             }
         }
     }
+}
+
+pub fn clear_explorer_preview_dev_url() {
+    let path = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("NexusAssetManager")
+        .join("explorer-preview-dev.url");
+    let _ = std::fs::remove_file(path);
 }
 
 pub fn configure_explorer_preview_dev_url() {
