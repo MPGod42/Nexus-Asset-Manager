@@ -3,6 +3,7 @@ import { getAssetAPI } from '../lib/assetApi';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { Asset, AssetMetadata } from '../types/asset';
 import { toAssetUrl } from '../utils/assetUrl';
+import { postExplorerMessage } from '../explorer/bridge';
 import { 
   Copy, 
   Check, 
@@ -329,7 +330,9 @@ export const DocumentPreview: React.FC<DocPreviewProps> = ({ asset, onUpdateMeta
       } catch (err: any) {
         if (controller.signal.aborted || err.name === 'AbortError') return;
         console.error('Error streaming document preview:', err);
-        setError(err.message || 'Unable to read text document');
+        const msg = err.message || 'Unable to read text document';
+        postExplorerMessage('nexus-preview', 'error', { message: `document load: ${msg}`, url: fileUrl, path: asset.path });
+        setError(msg);
         setIsStreaming(false);
       }
     };

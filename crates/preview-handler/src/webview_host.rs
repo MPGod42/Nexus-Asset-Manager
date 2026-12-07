@@ -72,6 +72,8 @@ pub struct WebViewHost {
     message_token: i64,
     process_failed_token: i64,
     page_ready: bool,
+    mapped_file_dir: Option<String>,
+    load_seq: u64,
     notify: Arc<AtomicIsize>,
     pending_notify: Arc<AtomicBool>,
     dead: Arc<AtomicBool>,
@@ -119,8 +121,9 @@ impl WebViewHost {
         host.set_transparent(is_model_path(file_path));
         let mapped_path =
             prepare_browser_asset(file_path).unwrap_or_else(|| PathBuf::from(file_path));
+        host.load_seq = host.load_seq.wrapping_add(1);
         host.map_app_root()?;
-        host.map_file_root(&mapped_path)?;
+        let _ = host.map_file_root(&mapped_path)?;
         host.navigate_prepared(file_path, &mapped_path)?;
         Ok(host)
     }
@@ -258,9 +261,13 @@ impl WebViewHost {
         self.set_transparent(is_model_path(file_path));
         let mapped_path =
             prepare_browser_asset(file_path).unwrap_or_else(|| PathBuf::from(file_path));
+        self.load_seq = self.load_seq.wrapping_add(1);
         self.map_app_root()?;
-        self.map_file_root(&mapped_path)?;
-        if self.page_ready {
+        let dir_changed = self.map_file_root(&mapped_path)?;
+        // WebView2's SetVirtualHostNameToFolderMapping only applies to resource
+        // loaders created on a subsequent navigation. Reuse the live page via
+        // postMessage only when the mapped folder is unchanged.
+        if self.page_ready && !dir_changed {
             if self.post_preview_load(file_path, &mapped_path).is_ok() {
                 return Ok(());
             }
@@ -272,6 +279,7 @@ impl WebViewHost {
     pub fn warmup_shell(&mut self) -> Result<()> {
         self.set_muted(true);
         self.set_transparent(false);
+        self.mapped_file_dir = None;
         self.map_app_root()?;
         if let Some(url) = shell_url(true) {
             self.page_ready = false;
@@ -300,8 +308,12 @@ impl WebViewHost {
         Ok(())
     }
 
-    fn map_file_root(&self, mapped_path: &Path) -> Result<()> {
+    fn map_file_root(&mut self, mapped_path: &Path) -> Result<bool> {
         let file_parent = mapped_path.parent().unwrap_or_else(|| Path::new("."));
+        let dir_key = normalize_dir_key(file_parent);
+        if self.mapped_file_dir.as_deref() == Some(dir_key.as_str()) {
+            return Ok(false);
+        }
         let file_parent_w = wide(&file_parent.to_string_lossy());
         let file_host_w = wide(FILE_HOST);
         unsafe {
@@ -312,7 +324,8 @@ impl WebViewHost {
                 COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW,
             )?;
         }
-        Ok(())
+        self.mapped_file_dir = Some(dir_key);
+        Ok(true)
     }
 
     fn navigate_prepared(&mut self, file_path: &str, mapped_path: &Path) -> Result<()> {
@@ -322,11 +335,12 @@ impl WebViewHost {
             .and_then(|s| s.to_str())
             .unwrap_or_default();
         let query = format!(
-            "explorer=1&fileHost={}&file={}&path={}&model={}",
+            "explorer=1&fileHost={}&file={}&path={}&model={}&v={}",
             FILE_HOST,
             encode_query(file),
             encode_query(file_path),
-            if is_model_path(file_path) { "1" } else { "0" }
+            if is_model_path(file_path) { "1" } else { "0" },
+            self.load_seq
         );
         let target = match shell_url(false) {
             Some(base) => {
@@ -352,6 +366,7 @@ impl WebViewHost {
                 "file": file,
                 "path": file_path,
                 "model": is_model_path(file_path),
+                "v": self.load_seq.to_string(),
             },
         });
         self.post_json(&message)
@@ -777,6 +792,8 @@ fn finish_controller(controller: ICoreWebView2Controller) -> Result<WebViewHost>
         message_token,
         process_failed_token,
         page_ready: false,
+        mapped_file_dir: None,
+        load_seq: 0,
         notify,
         pending_notify,
         dead,
@@ -1140,6 +1157,14 @@ fn is_local_dev_server_alive(url: &str) -> bool {
     };
     let addr = SocketAddr::from((ip, port));
     TcpStream::connect_timeout(&addr, Duration::from_millis(40)).is_ok()
+}
+
+fn normalize_dir_key(dir: &Path) -> String {
+    let mut s = dir.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    while s.len() > 3 && s.ends_with('/') {
+        s.pop();
+    }
+    s
 }
 
 fn user_data_dir() -> PathBuf {

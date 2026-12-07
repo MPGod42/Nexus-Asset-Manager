@@ -18,6 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 struct Args {
     ui_root: Option<PathBuf>,
+    check_file: Option<PathBuf>,
     timeout: Duration,
     fail_above: Duration,
     json: bool,
@@ -25,6 +26,7 @@ struct Args {
 
 fn parse_args() -> Args {
     let mut ui_root = None;
+    let mut check_file = None;
     let mut timeout = Duration::from_millis(15_000);
     let mut fail_above = Duration::from_millis(1_000);
     let mut json = false;
@@ -35,6 +37,10 @@ fn parse_args() -> Args {
             "--ui-root" => {
                 i += 1;
                 ui_root = args.get(i).map(PathBuf::from);
+            }
+            "--check-file" => {
+                i += 1;
+                check_file = args.get(i).map(PathBuf::from);
             }
             "--timeout-ms" => {
                 i += 1;
@@ -57,6 +63,7 @@ fn parse_args() -> Args {
     }
     Args {
         ui_root,
+        check_file,
         timeout,
         fail_above,
         json,
@@ -104,6 +111,23 @@ fn main() {
     let controls_ok = verify_model_controls(parent, &fixtures.model, args.timeout);
     report["controlsOk"] = serde_json::json!(controls_ok);
 
+    let (same_a_ok, same_a_detail) =
+        verify_fetch(parent, &fixtures.same_name_a, Some("folder-one"), args.timeout);
+    let (cross_folder_ok, cross_folder_detail) =
+        verify_fetch(parent, &fixtures.same_name_b, Some("folder-two"), args.timeout);
+    let (extra_ok, extra_detail) = if let Some(extra) = &args.check_file {
+        verify_fetch(parent, &extra.to_string_lossy(), None, args.timeout)
+    } else {
+        (true, "skipped".to_string())
+    };
+    let cross_ok = same_a_ok && cross_folder_ok && extra_ok;
+    report["crossFolderOk"] = serde_json::json!(cross_ok);
+    report["crossFolderDetail"] = serde_json::json!({
+        "folderA": same_a_detail,
+        "folderB": cross_folder_detail,
+        "extra": extra_detail
+    });
+
     let warm_ok = warm
         .ui_ms
         .map(|ms| ms < args.fail_above.as_millis())
@@ -112,7 +136,7 @@ fn main() {
         .ui_ms
         .map(|ms| ms < args.fail_above.as_millis())
         .unwrap_or(false);
-    report["ok"] = serde_json::json!(warm_ok && model_ok && controls_ok);
+    report["ok"] = serde_json::json!(warm_ok && model_ok && controls_ok && cross_ok);
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
@@ -134,20 +158,27 @@ fn main() {
             "  3d-controls  {}",
             if controls_ok { "ok" } else { "FAILED" }
         );
-        if warm_ok && model_ok && controls_ok {
+        println!(
+            "  cross-folder {} (A: {} | B: {} | extra: {})",
+            if cross_ok { "ok" } else { "FAILED" },
+            same_a_detail,
+            cross_folder_detail,
+            extra_detail
+        );
+        if warm_ok && model_ok && controls_ok && cross_ok {
             println!(
-                "PASS: warm image and model UI loaded under {} ms",
+                "PASS: warm image, model, and cross-folder fetch loaded under {} ms",
                 args.fail_above.as_millis()
             );
         } else {
             println!(
-                "FAIL: warm UI did not load under {} ms or 3D controls did not apply",
+                "FAIL: warm UI did not load under {} ms, 3D controls failed, or cross-folder fetch failed",
                 args.fail_above.as_millis()
             );
         }
     }
 
-    std::process::exit(if warm_ok && model_ok && controls_ok {
+    std::process::exit(if warm_ok && model_ok && controls_ok && cross_ok {
         0
     } else {
         1
@@ -178,6 +209,73 @@ fn verify_model_controls(parent: HWND, path: &str, timeout: Duration) -> bool {
     let ok = ui.current_shading() == ShadingMode::Wireframe;
     drop(ui);
     ok
+}
+
+fn verify_fetch(
+    parent: HWND,
+    path: &str,
+    expected_text: Option<&str>,
+    timeout: Duration,
+) -> (bool, String) {
+    let mut ui = create_ui(parent);
+    let started = Instant::now();
+    ui.load_asset_path(Some(path));
+    if !wait_ui(&mut ui, timeout) {
+        drop(ui);
+        return (false, "ui timeout".to_string());
+    }
+    let ui_ms = started.elapsed().as_millis();
+    ui.execute_preview_script(
+        r#"(async () => {
+          const info = window.__NEXUS_EXPLORER_PREVIEW__;
+          try {
+            const url = info && info.assetUrl;
+            const res = await fetch(url);
+            const buf = await res.arrayBuffer();
+            const text = buf.byteLength <= 64 ? new TextDecoder().decode(buf) : '';
+            chrome.webview.postMessage(JSON.stringify({
+              type: 'nexus-preview',
+              command: 'error',
+              payload: { message: 'PROBE_RESULT:ok status=' + res.status + ' bytes=' + buf.byteLength + ' text=' + text + ' url=' + url }
+            }));
+          } catch (e) {
+            chrome.webview.postMessage(JSON.stringify({
+              type: 'nexus-preview',
+              command: 'error',
+              payload: { message: 'PROBE_RESULT:err ' + (e && e.message ? e.message : String(e)) + ' url=' + (info && info.assetUrl) }
+            }));
+          }
+        })();"#,
+    );
+    let deadline = Instant::now() + Duration::from_millis(5_000);
+    let ptr = &mut *ui as *mut PreviewUi;
+    while Instant::now() < deadline {
+        pump();
+        unsafe {
+            (*ptr).pump_webview_messages();
+        }
+        if let Some(msg) = unsafe { (*ptr).last_preview_error() } {
+            if let Some(rest) = msg.strip_prefix("PROBE_RESULT:") {
+                let text_ok = match expected_text {
+                    Some(exp) => rest.contains(&format!("text={exp} ")),
+                    None => true,
+                };
+                let ok = rest.starts_with("ok ")
+                    && rest.contains("status=200")
+                    && !rest.contains("bytes=0")
+                    && text_ok;
+                let detail = format!("{rest} ui={ui_ms}ms");
+                drop(ui);
+                return (ok, detail);
+            }
+        }
+    }
+    let detail = ui
+        .last_preview_error()
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "probe timeout".to_string());
+    drop(ui);
+    (false, detail)
 }
 
 struct Run {
@@ -312,14 +410,19 @@ struct Fixtures {
     image_a: String,
     image_b: String,
     model: String,
+    same_name_a: String,
+    same_name_b: String,
 }
 
 fn write_fixtures() -> Fixtures {
     let dir = std::env::temp_dir().join(format!("nexus-preview-latency-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
+    let sub = dir.join("nested_folder");
+    let _ = std::fs::create_dir_all(&sub);
     let image_a = dir.join("a.png");
     let image_b = dir.join("b.png");
     let model = dir.join("cube.obj");
+    let same_name_a = dir.join("same.txt");
+    let same_name_b = sub.join("same.txt");
     std::fs::write(&image_a, TINY_PNG).unwrap();
     std::fs::write(&image_b, TINY_PNG).unwrap();
     std::fs::write(
@@ -327,10 +430,14 @@ fn write_fixtures() -> Fixtures {
         "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3\nf 1 3 4\n",
     )
     .unwrap();
+    std::fs::write(&same_name_a, "folder-one").unwrap();
+    std::fs::write(&same_name_b, "folder-two").unwrap();
     Fixtures {
         image_a: image_a.to_string_lossy().into_owned(),
         image_b: image_b.to_string_lossy().into_owned(),
         model: model.to_string_lossy().into_owned(),
+        same_name_a: same_name_a.to_string_lossy().into_owned(),
+        same_name_b: same_name_b.to_string_lossy().into_owned(),
     }
 }
 

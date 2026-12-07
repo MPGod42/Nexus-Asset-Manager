@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 const CLSID: &str = "{02756A66-38A9-4249-916A-AC9BECA3142D}";
 /// Keep in sync with `crates/preview-handler/src/registration.rs`.
-const HANDLER_GENERATION: u32 = 6;
+const HANDLER_GENERATION: u32 = 7;
 
 pub fn handle_cli() -> bool {
     let args: Vec<String> = std::env::args().collect();

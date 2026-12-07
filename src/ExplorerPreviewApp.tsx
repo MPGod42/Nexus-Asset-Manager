@@ -10,6 +10,7 @@ function sourceFromLocation() {
     path: params.get('path') || '',
     file: params.get('file') || '',
     fileHost: params.get('fileHost') || 'nexus-file.local',
+    version: params.get('v') || '',
     warmup: params.get('warmup') === '1'
   };
 }
@@ -63,22 +64,30 @@ export const ExplorerPreviewApp: React.FC = () => {
         stopAllDomMedia();
         (window as unknown as { __NEXUS_EXPLORER_PREVIEW__?: { path: string; assetUrl: string } }).__NEXUS_EXPLORER_PREVIEW__ = undefined;
         setPlugin(null);
-        setSource({ path: '', file: '', fileHost: 'nexus-file.local', warmup: false });
+        setSource({ path: '', file: '', fileHost: 'nexus-file.local', version: '', warmup: false });
         return;
       }
 
       if (value.command !== 'load') return;
-      const payload = (value.payload || value.value || {}) as { path?: string; file?: string; fileHost?: string; model?: boolean };
+      const payload = (value.payload || value.value || {}) as {
+        path?: string;
+        file?: string;
+        fileHost?: string;
+        model?: boolean;
+        v?: string;
+      };
       if (!payload.path) return;
       stopAllDomMedia();
       const nextPath = payload.path;
       const nextFile = payload.file || nextPath.split(/[\\/]/).pop() || '';
       const nextHost = payload.fileHost || 'nexus-file.local';
+      const nextVersion = payload.v || '';
+      const versionSuffix = nextVersion ? `?v=${encodeURIComponent(nextVersion)}` : '';
       (window as unknown as { __NEXUS_EXPLORER_PREVIEW__?: { path: string; assetUrl: string } }).__NEXUS_EXPLORER_PREVIEW__ = {
         path: nextPath,
-        assetUrl: `https://${nextHost}/${encodeURIComponent(nextFile)}`
+        assetUrl: `https://${nextHost}/${encodeURIComponent(nextFile)}${versionSuffix}`
       };
-      setSource({ path: nextPath, file: nextFile, fileHost: nextHost, warmup: false });
+      setSource({ path: nextPath, file: nextFile, fileHost: nextHost, version: nextVersion, warmup: false });
     };
 
     webview.addEventListener('message', onMessage);
@@ -132,7 +141,7 @@ export const ExplorerPreviewApp: React.FC = () => {
 
   return (
     <main className={`explorer-preview-root ${isModelPreview ? 'explorer-model-preview-root' : ''}`}>
-      {Preview && path ? <Preview key={path} asset={asset} /> : null}
+      {Preview && path ? <Preview key={`${path}::${source.version}`} asset={asset} /> : null}
     </main>
   );
 };

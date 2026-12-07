@@ -7,6 +7,7 @@ pub enum PreviewMessage {
     Ready,
     Ui { category: Option<String> },
     Load,
+    Error(String),
     Shading(ShadingMode),
     Lighting(LightingPreset),
     Grid(bool),
@@ -45,6 +46,30 @@ pub fn parse_web_message(raw: &str) -> Option<PreviewMessage> {
                     .map(|s| s.to_string()),
             }),
             "load" => Some(PreviewMessage::Load),
+            "error" => {
+                let payload = value.get("payload").or_else(|| value.get("value"));
+                let msg = payload
+                    .and_then(|p| {
+                        p.as_str()
+                            .map(|s| s.to_string())
+                            .or_else(|| {
+                                p.get("message")
+                                    .and_then(|m| m.as_str())
+                                    .map(|m| {
+                                        let extra = p
+                                            .get("url")
+                                            .and_then(|u| u.as_str())
+                                            .or_else(|| p.get("path").and_then(|u| u.as_str()));
+                                        match extra {
+                                            Some(e) => format!("{m} ({e})"),
+                                            None => m.to_string(),
+                                        }
+                                    })
+                            })
+                    })
+                    .unwrap_or_else(|| "unknown preview error".to_string());
+                Some(PreviewMessage::Error(msg))
+            }
             _ => None,
         },
         "nexus-3d" => match command {

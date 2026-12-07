@@ -170,6 +170,7 @@ pub struct PreviewUi {
     load_started: Option<Instant>,
     metrics: PreviewLoadMetrics,
     ui_ready: AtomicBool,
+    last_preview_error: Option<String>,
 }
 
 impl PreviewUi {
@@ -213,6 +214,7 @@ impl PreviewUi {
             load_started: None,
             metrics: PreviewLoadMetrics::default(),
             ui_ready: AtomicBool::new(false),
+            last_preview_error: None,
         });
         unsafe {
             ui.font = CreateFontW(
@@ -534,6 +536,7 @@ impl PreviewUi {
     pub fn load_asset_path(&mut self, path: Option<&str>) {
         self.clear_content();
         self.metrics = PreviewLoadMetrics::default();
+        self.last_preview_error = None;
         self.ui_ready.store(false, Ordering::SeqCst);
         self.load_started = Some(Instant::now());
         let Some(path) = path.filter(|p| !p.trim().is_empty()) else {
@@ -713,6 +716,10 @@ impl PreviewUi {
 
     pub fn is_explorer_ui_ready(&self) -> bool {
         self.ui_ready.load(Ordering::SeqCst)
+    }
+
+    pub fn last_preview_error(&self) -> Option<&str> {
+        self.last_preview_error.as_deref()
     }
 
     pub fn current_shading(&self) -> ShadingMode {
@@ -1149,6 +1156,10 @@ impl PreviewUi {
                     self.post_mesh_stats();
                 }
                 PreviewMessage::Load => {}
+                PreviewMessage::Error(msg) => {
+                    log::write(&format!("Explorer preview frontend error: {msg}"));
+                    self.last_preview_error = Some(msg);
+                }
                 PreviewMessage::Shading(mode) => {
                     log::write("Explorer WebView2 3D command: shading");
                     self.set_shading(mode);

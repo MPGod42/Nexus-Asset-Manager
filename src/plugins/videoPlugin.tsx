@@ -2,6 +2,7 @@ import React, { useRef, useState, useEffect, useCallback } from 'react';
 import { getAssetAPI } from '../lib/assetApi';
 import { Asset, AssetMetadata } from '../types/asset';
 import { toAssetUrl } from '../utils/assetUrl';
+import { postExplorerMessage } from '../explorer/bridge';
 import { 
   Play, 
   Pause, 
@@ -306,7 +307,9 @@ export const VideoPreview: React.FC<{ asset: Asset; onUpdateMetadata?: (m: Parti
       setIsLoadingMedia(false);
     }
     if (!isMountedRef.current || currentAssetPathRef.current !== failedPath) return;
-    setError('Cannot decode video stream or unsupported codec. You can launch it with your system video player.');
+    const msg = 'Cannot decode video stream or unsupported codec. You can launch it with your system video player.';
+    postExplorerMessage('nexus-preview', 'error', { message: `video load: ${msg}`, url: resolvedSrc, path: failedPath });
+    setError(msg);
   };
 
   return (

@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import { getAssetAPI } from '../lib/assetApi';
 import { Asset, AssetImageMetadata, AssetMetadata } from '../types/asset';
 import { toAssetUrl } from '../utils/assetUrl';
+import { postExplorerMessage } from '../explorer/bridge';
 import { 
   ZoomIn, 
   ZoomOut, 
@@ -120,7 +121,9 @@ export const ImagePreview: React.FC<ImagePreviewProps> = ({ asset, onUpdateMetad
       }
     }
     const ext = asset.extension.toUpperCase().replace('.', '');
-    setError(`Cannot preview ${ext} texture. You can open it in your image editor.`);
+    const msg = `Cannot preview ${ext} texture. You can open it in your image editor.`;
+    postExplorerMessage('nexus-preview', 'error', { message: `image load: ${msg}`, url: resolvedSrc, path: asset.path });
+    setError(msg);
   };
 
   // Wheel Zoom (centered on cursor)

@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react'
 import { getAssetAPI } from '../lib/assetApi';
 import { Asset, AssetMetadata } from '../types/asset';
 import { toAssetUrl } from '../utils/assetUrl';
+import { postExplorerMessage } from '../explorer/bridge';
 import { 
   Play, 
   Pause, 
@@ -522,7 +523,9 @@ export const AudioPreview: React.FC<{ asset: Asset; onUpdateMetadata?: (m: Parti
 
       audioEl.onerror = () => {
         if (isCancelled) return;
-        setError('Unsupported audio codec or unable to stream file.');
+        const msg = 'Unsupported audio codec or unable to stream file.';
+        postExplorerMessage('nexus-preview', 'error', { message: `audio stream: ${msg}`, url: targetUrl, path: asset.path });
+        setError(msg);
         setLoading(false);
       };
 
@@ -671,7 +674,13 @@ export const AudioPreview: React.FC<{ asset: Asset; onUpdateMetadata?: (m: Parti
       } catch (err: any) {
         if (!isCancelled && err?.name !== 'AbortError') {
           console.error('Audio loading error:', err);
-          setError(err.message || 'Cannot decode audio format or unsupported codec.');
+          const msg = err.message || 'Cannot decode audio format or unsupported codec.';
+          postExplorerMessage('nexus-preview', 'error', {
+            message: `audio load: ${msg}`,
+            url: toAssetUrl(asset.path),
+            path: asset.path
+          });
+          setError(msg);
           setLoading(false);
         }
       }
